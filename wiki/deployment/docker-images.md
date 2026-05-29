@@ -88,7 +88,30 @@ docker build -f Dockerfile.codex -t openab-codex:latest .
 docker build -f gateway/Dockerfile -t openab-gateway:latest gateway/
 ```
 
-Released images appear at `ghcr.io/openabdev/openab[-<agent>]:<version>`.
+Released images appear at `ghcr.io/openabdev/openab[-<agent>]:<tag>`.
+
+### Image tags / Image tag 約定
+
+GHCR 上同一個 image 有多種 tag 並存,**指向同一份 manifest 也可能不同**:
+
+| Tag | 例子 | 指向 |
+|---|---|---|
+| `latest` | `:latest` | **目前最新 release**(stable 或 beta,看 release 流程當下選擇) |
+| Semver release | `:0.8.3-beta.8` | 對應 `Chart.yaml` 的 `appVersion`(此版號是 chart 軸,**不一定等於 Cargo crate 版號**) |
+| Cargo crate version | `:0.8.3` | 若 release 流程同時 publish 純 Cargo 版號 tag,會等於 `Cargo.toml` 內值 |
+| Commit / PR | `:sha-abc1234`、`:pr-521` | CI 預覽用,不建議生產用 |
+
+**`docker-compose.yml` 預設 `:latest` 適合本機開發**,但對生產或 reproducible
+環境**應該釘 semver tag**,避免某天 `docker compose pull` 拉到大版本變動。
+
+查實際運行的版本:
+
+```bash
+docker compose exec openab openab --version
+docker inspect openab-claude --format='{{index .Config.Labels "org.opencontainers.image.version"}}'
+```
+
+對應 source of truth 表,見 [`overview.md` § Versions & releases](../overview.md#versions--releases--版本與發行)。
 
 ---
 

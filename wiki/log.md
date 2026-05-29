@@ -64,6 +64,53 @@ Outstanding follow-ups (deferred to later lint passes):
 - The CI/CD page lists 22 workflows by name only; a full per-workflow page set
   is deferred unless someone needs it.
 
+## [2026-05-13] refactor | normalize version references across wiki
+
+Auditing during the install revealed that **three independent version
+axes** (broker crate / gateway crate / Helm chart `appVersion`) were
+silently mixed in the wiki, and the relationship between Cargo crate
+version and GHCR image tag was implicit.
+
+Audit summary:
+
+- `../Cargo.toml` → `0.8.3` (broker, stable)
+- `../gateway/Cargo.toml` → `0.4.0` (gateway, stable)
+- `../charts/openab/Chart.yaml` → `version: 0.8.3-beta.8`,
+  `appVersion: "0.8.3-beta.8"` (chart points at a beta image tag)
+- `../Dockerfile.claude` ARG defaults → `CLAUDE_AGENT_ACP_VERSION=0.29.2`,
+  `CLAUDE_CODE_VERSION=2.1.124`
+
+Changes applied:
+
+- `overview.md` — replaced the one-line "Versions at the time of this
+  wiki bootstrap…" footnote with a full **Versions & releases** section.
+  Includes a 4-column table (axis / source-of-truth file / current value /
+  purpose), an ASCII diagram showing how the three axes flow into GHCR
+  image tags, an explicit note that broker `Cargo.toml` ≠ Chart
+  `appVersion`, and per-agent pin pointers.
+- `deployment/docker-images.md` — added an **Image tags** subsection
+  documenting the `:latest` / semver / commit-SHA tagging conventions,
+  flagging that `:latest` is fine for local dev but **production should
+  pin a semver tag**.
+- `deployment/ci-cd.md` — clarified `gateway-release-pr.yml` entry to
+  state broker and gateway move on **separate cadences**, not that one
+  is "vs" the other.
+
+Intentionally **not** changed:
+
+- `v0.8.2-beta.1` historical anchors in `adrs/adr-005-turn-boundary-batching.md`,
+  `modules/dispatch.md`, `modules/config.md`, `architecture/message-flow.md`.
+  These describe "preserves v0.8.2-beta.1 behaviour" as a design statement
+  pinned to a specific past release — they are not claims about current
+  state.
+- `log.md` earlier entries — frozen timestamps; not rewritten.
+
+Outcome: any future "what version am I running?" question now has a
+single home (`overview.md` § Versions & releases) and a verification
+command (`docker compose exec openab openab --version`).
+
+---
+
 ## [2026-05-13] ingest | cost-and-quota + observability concept pages
 
 Added two new concept pages, distilling questions that came up during the
@@ -170,3 +217,55 @@ Ran an automated lint sweep over the freshly-created wiki:
 
 The wiki is internally consistent and ready for normal use. Next ingest /
 query operations can append below this entry.
+
+---
+
+## [2026-05-22] ingest | Codex + Discord SOP + model-compatibility lesson
+
+Built and verified `../deploy-codex-discord/` — the Codex sibling of the
+Claude deployment — and wrote `../deploy-codex-discord/SOP.md`, a complete
+macOS Docker Desktop runbook. Verified end-to-end on 2026-05-20/05-21 with
+`openab-codex:latest` (image built 2026-05-01), `@zed-industries/codex-acp@0.11.1`,
+`@openai/codex@0.128.0`. The deploy folder ships `docker-compose.yml`,
+`config.toml`, `.env(.example)`, `README.md`, `SOP.md`, and a
+`codex-skills/discord-imagegen-deliver/` Codex skill.
+
+Wiki changes:
+
+- **`agents/agents.md` — corrected a stale claim.** The Codex section's config
+  block said `command = "codex"`, `args = ["--acp"]`, contradicting both the
+  page's own "At a glance" table and the verified deployment. Fixed to
+  `command = "codex-acp"` + the model override, added the model-compatibility
+  caveat and image-generation notes, bumped `updated` + `sources`.
+- **`index.md`** — added the Codex SOP under "Runbooks / 安裝 SOP".
+
+Lessons learned during the actual install (where most of the debugging time went):
+
+- **The headline gotcha: codex-acp 0.11.1 hard-defaults to `gpt-5.2-codex`.**
+  All `-codex`-suffixed models are API-key-billing only; under ChatGPT-account
+  device-auth the OpenAI API returns HTTP 400, codex-acp re-wraps it as
+  JSON-RPC `-32603`, and the user sees `Internal Error (code: -32603)` or a
+  silent stall with nothing in the broker log at INFO level. Fix: override the
+  session model with codex-acp's `-c model="..."` flag. The model must be both
+  (a) non-`-codex` (ChatGPT-auth compatible) and (b) old enough for the bundled
+  CLI — `gpt-5.5` fails with "requires a newer version of Codex". `gpt-5.4` is
+  the working choice for the 2026-05-01 image.
+- **`-32603` is opaque at INFO level.** The real error body only appears with
+  `RUST_LOG=openab::acp=trace`. SOP §7.4 documents toggling this; the deploy
+  `docker-compose.yml` keeps the line commented for quick re-enable.
+- **Sandbox was a red herring.** Early debugging chased `bwrap`/sandbox and
+  network theories; codex-acp had already negotiated `full-access` mode. A
+  direct `codex exec` test (SOP §7.5) isolates Codex-vs-codex-acp definitively
+  — it succeeded on `gpt-5.5`, which is what pointed at the model axis.
+- **Image delivery needs an agent-side token.** OpenAB streams text only and
+  does not relay attachments. Codex must POST to the Discord REST API itself;
+  the token reaches the agent only via `[agent].env` because OpenAB clears the
+  agent environment. SOP §9.2 packages this as the `discord-imagegen-deliver`
+  skill.
+- **`docker compose cp`'d skill files land root-owned, mode 600/700.** The
+  Codex agent runs as `node` and cannot read them, so the skill silently falls
+  back to inline curl. The cp step must be followed by a root `chown`+`chmod`
+  (SOP §9.2 Step 2).
+
+This deployment runs alongside the Claude deployment — separate container,
+volume, and Discord bot, same server.

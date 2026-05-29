@@ -43,7 +43,7 @@ The full set is the gate for merging. From `../AGENTS.md` § Build & Verify:
 |---|---|---|
 | `release.yml` | git tag `v*` | builds + publishes Docker images to GHCR; creates GitHub Release with notes |
 | `release-pr.yml` | manual dispatch | opens a PR with version bumps for the main crate |
-| `gateway-release-pr.yml` | manual dispatch | same for the gateway crate (independent versioning, currently `0.4.0` vs main `0.8.3`) |
+| `gateway-release-pr.yml` | manual dispatch | same for the gateway crate (independent versioning; broker `0.8.3` and gateway `0.4.0` move on separate cadences) |
 | `tag-on-merge.yml` | merge to main | auto-creates a tag after a release PR merges |
 
 Two-crate / two-cadence model: `openab` (main) and `openab-gateway` are

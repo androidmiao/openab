@@ -9,9 +9,10 @@ sources:
   - ../docs/opencode.md
   - ../docs/copilot.md
   - ../docs/cursor.md
+  - ../deploy-codex-discord/SOP.md
   - ../README.md
 related: [../architecture/acp-protocol, ../modules/acp, ../deployment/docker-images, ../deployment/helm-chart, ../adrs/adr-006-context-aware-token]
-updated: 2026-05-12
+updated: 2026-05-22
 ---
 
 OpenAB 不綁定特定 AI 模型,只要 CLI 能講 ACP(JSON-RPC over stdio)就能用。本
@@ -88,19 +89,37 @@ working_dir = "/home/node"
 
 ## Codex
 
-`../docs/codex.md`
+`../docs/codex.md` · verified local runbook: `../deploy-codex-discord/SOP.md`
 
 ```toml
 [agent]
-command     = "codex"
-args        = ["--acp"]
+command     = "codex-acp"
+args        = ["-c", "model=\"gpt-5.4\""]
 working_dir = "/home/node"
-# env = { OPENAI_API_KEY = "${OPENAI_API_KEY}" }
+# env empty for chat-only; add DISCORD_FILE_BOT_TOKEN for image upload (see below)
 ```
 
 - Uses the [`@zed-industries/codex-acp`](https://github.com/zed-industries/codex-acp)
-  adapter on top of OpenAI's Codex CLI.
-- Auth: prefer `codex login` over env var.
+  adapter on top of OpenAI's Codex CLI. The launch command is `codex-acp`
+  — **not** `codex --acp`.
+- Auth: prefer `codex login --device-auth` (ChatGPT-account device flow) over
+  `OPENAI_API_KEY`. Device-auth needs a **paid ChatGPT subscription**.
+- ⚠️ **Model-compatibility caveat (verified 2026-05-20).** codex-acp 0.11.1
+  hard-defaults a new session to `gpt-5.2-codex`. Every `-codex`-suffixed model
+  (`gpt-5.2-codex`, `gpt-5.3-codex`, `gpt-5.1-codex-max`, …) is **API-key-billing
+  only** — under ChatGPT-account auth the OpenAI API returns HTTP 400, codex-acp
+  wraps it as JSON-RPC `-32603`, and it surfaces in chat as
+  `Internal Error (code: -32603)` or a silent stall. Override the model with
+  codex-acp's `-c` flag to one that is (1) **not** `-codex`-suffixed and
+  (2) within the bundled CLI's range — `gpt-5.5` is too new for the 2026-05-01
+  `openab-codex` image and fails with "requires a newer version of Codex".
+  `gpt-5.4` satisfies both. Full diagnosis: `../deploy-codex-discord/SOP.md` §7.3.
+- **Image generation.** Enable with `codex features enable image_generation`
+  (`gpt-image-2` under the hood). OpenAB streams text only — it does not relay
+  attachments — so to send a generated image back to Discord, Codex must call
+  the Discord REST API itself. Pass an upload token via `[agent].env`
+  (`DISCORD_FILE_BOT_TOKEN`); `../deploy-codex-discord/` ships a
+  `discord-imagegen-deliver` Codex skill that packages this. See `../docs/codex.md`.
 - Reference architecture for cron-based screening uses Codex —
   [deployment/reference-architectures § K8s CronJob](../deployment/reference-architectures.md).
 

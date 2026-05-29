@@ -62,6 +62,7 @@ maintained) lives in [`CLAUDE.md`](CLAUDE.md). The timeline of edits lives in
 ## Runbooks / 安裝 SOP
 
 - [SOP: Claude Code + Discord on macOS Docker](../deploy-claude-discord/SOP.md) — end-to-end verified procedure: install Docker Desktop → create Discord bot → configure files → `claude auth login` → verify in Discord; with troubleshooting tree.
+- [SOP: Codex + Discord on macOS Docker](../deploy-codex-discord/SOP.md) — verified Codex-agent runbook; covers the codex-acp model-compatibility fix (`-32603` under ChatGPT auth) and the image-generation + Discord-upload skill.
 
 ## Configuration / 設定
 

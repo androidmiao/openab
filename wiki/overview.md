@@ -106,7 +106,50 @@ Source of truth: `../DESIGN.md`. Full discussion: [Design Philosophy](architectu
 | `../gateway/src/adapters/telegram.rs` | 264 | Telegram adapter. |
 | `../gateway/src/adapters/line.rs` | 268 | LINE adapter. |
 
-Versions at the time of this wiki bootstrap: **OpenAB `0.8.3`**, **gateway `0.4.0`**.
+## Versions & releases / 版本與發行
+
+OpenAB 有**三個獨立的版號**,日常常常被搞混。三者的真值來源 (source of truth) 各自不同:
+
+| 軸 | 真值檔 | 目前值 | 用途 |
+|---|---|---|---|
+| **Broker crate** | `../Cargo.toml` | `0.8.3` | `cargo build` / `openab --version` 印出來的版號 |
+| **Gateway crate** | `../gateway/Cargo.toml` | `0.4.0` | 獨立發版週期(`gateway-release-pr.yml`),不一定跟 broker 同步 |
+| **Helm chart + appVersion** | `../charts/openab/Chart.yaml` | `0.8.3-beta.8` | `helm install` 的版號;`appVersion` 對應 GHCR 上的 image tag |
+
+```
+Cargo.toml 0.8.3            ──build──►  ghcr.io/openabdev/openab[-<agent>]:<tag>
+                                                                            │
+gateway/Cargo.toml 0.4.0    ──build──►  ghcr.io/openabdev/openab-gateway:<tag>
+                                                                            │
+                                            (Chart.yaml appVersion)         │
+                                              0.8.3-beta.8       ───────────┘
+                                                  ↑
+                          Helm install pulls this image tag by default
+```
+
+GHCR image tags 包含:`latest`、各個 release tag(`0.8.3-beta.8`、`0.8.3`)、與
+PR 預覽 tag。`docker-compose.yml` 預設用 `:latest`,實際對應的版本看你 pull
+的時間 — 用 `docker compose exec openab openab --version` 查實際運行的版本。
+
+ACP agent 端的版本(每個 `Dockerfile.<agent>` 內 pin 一組):
+
+| Agent image | Pin |
+|---|---|
+| `Dockerfile.claude` | `CLAUDE_AGENT_ACP_VERSION=0.29.2`, `CLAUDE_CODE_VERSION=2.1.124` |
+| `Dockerfile.kiro`(預設) | 由 base image 帶,看 base layer SHA |
+| 其他 | 各 Dockerfile 內 ARG / RUN 自看 |
+
+要查你 container 內實際的 agent 版本:
+
+```bash
+docker compose exec openab openab --version
+docker compose exec openab claude --version              # 若為 claude image
+docker compose exec openab kiro-cli --version            # 若為 kiro image
+```
+
+詳見 [`deployment/docker-images`](deployment/docker-images.md) 對 image tag /
+共用層的說明,與 [`deployment/ci-cd`](deployment/ci-cd.md) 對 broker / gateway
+雙軌發版週期的描述。
 
 ## Quick links to next steps / 下一步
 

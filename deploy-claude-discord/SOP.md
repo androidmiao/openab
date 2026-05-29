@@ -344,6 +344,44 @@ DM 模式:DM 永遠不需要 @mention,每則訊息都會被當隱式 mention 處
 
 ## 7. Troubleshooting / 常踩坑與排查
 
+### 7.0 `Cannot connect to the Docker daemon`
+
+完整錯誤:
+```
+Cannot connect to the Docker daemon at unix:///Users/<you>/.docker/run/docker.sock.
+Is the docker daemon running?
+```
+
+**意思**:Docker Desktop app 沒在跑(被關掉,或 Mac 重開機後沒自動啟動)。
+任何 `docker` / `docker compose` 指令都會失敗。**這不會弄壞 container 或
+volume** — 只是 daemon 停了。
+
+修復:
+
+```bash
+# 1. 啟動 Docker Desktop
+open -a Docker
+
+# 2. 等待右上角狀態列鯨魚 🐳 icon「不再動畫、不再轉」(20-40 秒)
+
+# 3. 確認 daemon 起來
+docker info | head -3
+
+# 4. 回到原本要做的事
+cd '/Users/<you>/.../openab/deploy-claude-discord'
+docker compose ps -a            # 看 container 狀態
+docker compose start openab     # 若 Exited
+# 或 docker compose up -d        # 若完全沒列出(volume 還在,不用重 login)
+```
+
+**防止再發生** — Mac 重開機後 Docker Desktop 預設不自動啟動。開啟自動啟動:
+
+> Docker Desktop → 右上齒輪 Settings → General →
+> ✅ **Start Docker Desktop when you sign in**
+
+搭配 `docker-compose.yml` 的 `restart: unless-stopped`,bot container 會在
+Docker 啟動後自動回來,不用手動 `up`。
+
 ### 7.1 Bot 在 Discord 顯示離線
 
 | 可能原因 | 確認 / 修正 |
@@ -599,6 +637,8 @@ docker compose logs -f openab
 | 多 agent 拓撲 | [`../wiki/concepts/multi-agent.md`](../wiki/concepts/multi-agent.md) |
 | 訊息模式(DM / Channel / Thread / Multi-bot) | [`../wiki/concepts/messaging-model.md`](../wiki/concepts/messaging-model.md) |
 | 完整 `config.toml` 參考 | [`../wiki/config/config-reference.md`](../wiki/config/config-reference.md) |
+| 何時燒 token / 鎖定建議 | [`../wiki/concepts/cost-and-quota.md`](../wiki/concepts/cost-and-quota.md) |
+| Log / Reaction / Health 觀察 | [`../wiki/concepts/observability.md`](../wiki/concepts/observability.md) |
 
 ---
 
@@ -607,3 +647,4 @@ docker compose logs -f openab
 | Date | Change |
 |---|---|
 | 2026-05-13 | Initial SOP. Verified end-to-end on macOS Apple Silicon + Docker Desktop. |
+| 2026-05-13 | 新增 §7.0「Cannot connect to the Docker daemon」排查 + Docker Desktop 開機自動啟動建議。交叉引用補上 wiki 的 cost-and-quota / observability 兩頁。 |
