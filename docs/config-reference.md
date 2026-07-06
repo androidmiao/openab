@@ -17,11 +17,52 @@ openab run -c https://example.com/config.toml
 
 # Remote URL via HTTP (warns — avoid in production; config contains secrets)
 openab run -c http://internal.example.com/config.toml
+
+# Amazon S3 (or S3-compatible) object
+openab run -c s3://my-bucket/path/to/config.toml
 ```
 
 Remote config is fetched via HTTP GET with a 10-second timeout and a 1 MiB response size limit. Environment variable expansion (`${VAR}`) works identically on both local and remote config content.
 
-> **Security best practice:** Never hardcode secrets in remote config files. Use environment variable references like `bot_token = "${DISCORD_BOT_TOKEN}"` and inject the actual values via local environment variables or Kubernetes Secrets. OpenAB expands `${VAR}` identically for both local and remote config.
+> **Security best practice:** Never hardcode secrets in remote config files. Use environment variable references like `bot_token = "${DISCORD_BOT_TOKEN}"` and inject the actual values via local environment variables or Kubernetes Secrets. For centralized secret management with rotation and audit, use `[secrets.refs]` with AWS Secrets Manager or an exec provider — see [secrets-management.md](secrets-management.md). OpenAB expands `${VAR}` identically for both local and remote config.
+
+### `s3://` config source
+
+`openab run -c s3://<bucket>/<key>` fetches the config object directly from Amazon S3
+(requires a build with the `config-s3` feature, which is on by default). The same
+1 MiB size cap, UTF-8 validation, and `${VAR}` expansion apply as for HTTP(S) sources.
+
+**Credential & region resolution** uses the standard AWS provider chain — the same
+mechanism as `aws-sm://` secret references:
+
+- environment variables (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`),
+- shared config/credentials files (`~/.aws/...`),
+- container/instance roles: **IRSA / EKS Pod Identity** (Kubernetes) or the **ECS task role** / EC2 instance role.
+
+There is no `[s3]` config section for this: the credentials needed to *fetch* the
+config cannot live *inside* the config you are fetching. Configure the bootstrap S3
+access via the environment/role above.
+
+**Minimum IAM policy** — scope the role to only the config prefix, never `Resource: "*"`:
+
+```json
+{
+  "Effect": "Allow",
+  "Action": ["s3:GetObject"],
+  "Resource": "arn:aws:s3:::my-bucket/path/to/*"
+}
+```
+
+> **Secrets still never belong in the config object.** The `s3://` loader does not
+> resolve secrets — it only fetches text and expands `${VAR}`. Keep secrets out of the
+> S3 object and inject them via env vars / `[secrets.refs]` as above.
+
+> **S3-compatible stores (Cloudflare R2, MinIO):** R2 generally works by setting
+> `AWS_ENDPOINT_URL_S3` (plus R2 keys and `AWS_REGION=auto`). MinIO and some others
+> additionally require path-style addressing, which the standard AWS env vars do not
+> cover yet — explicit endpoint / path-style support is tracked as a follow-up. Only
+> point the endpoint at trusted hosts; a poisoned endpoint env var could redirect the
+> fetch to a malicious server.
 
 ---
 
@@ -37,10 +78,13 @@ Discord adapter. Requires a Discord bot token.
 | `allow_all_users` | bool \| omit | auto-detect | `true` = any user; `false` = only `allowed_users`. Omitted = inferred from list. |
 | `allowed_users` | string[] | `[]` | User IDs to allow. Only checked when `allow_all_users` resolves to false. |
 | `allow_bot_messages` | string | `"off"` | `"off"` — ignore all bot messages. `"mentions"` — only process bot messages that @mention this bot. `"all"` — process all bot messages (capped by `max_bot_turns`). |
-| `trusted_bot_ids` | string[] | `[]` | When non-empty, only these bot IDs pass the bot gate. Empty = any bot (mode permitting). Ignored when `allow_bot_messages = "off"`. |
-| `allow_user_messages` | string | `"involved"` | `"involved"` — reply in threads bot has participated in without @mention; channel messages require @mention; DMs always process. `"mentions"` — always require @mention. `"multibot-mentions"` — like `"involved"`, but require @mention once another bot has posted in the thread. |
+| `trusted_bot_ids` | string[] | `[]` | When non-empty, only these bot IDs pass the bot gate. Empty = any bot (mode permitting). **Admission override:** a trusted bot that @mentions this bot bypasses `allow_bot_messages` mode entirely (treated as human @mention, can pull bot into threads). |
+| `allow_user_messages` | string | `"multibot-mentions"` | `"multibot-mentions"` — like `"involved"`, but require @mention once another bot has posted in the thread (recommended for multi-bot deployments). `"involved"` — reply in threads bot has participated in without @mention; channel messages require @mention; DMs always process. `"mentions"` — always require @mention. |
 | `allow_dm` | bool | `false` | `true` = respond to Discord DMs; `false` = ignore DMs. `allowed_users` still applies in DMs. Each DM user consumes one session slot. |
 | `max_bot_turns` | u32 | `100` | Max consecutive bot turns per thread before throttling (soft limit). Human message resets the counter. A compiled-in hard cap of 1000 consecutive bot messages is always enforced. |
+| `message_processing_mode` | string | `"per-message"` | Message dispatch mode: `"per-message"` (each message = own turn), `"per-thread"` (all messages in thread share one buffer), or `"per-lane"` (each sender gets own buffer). See [Message Dispatch Modes](message-dispatch-modes.md). |
+| `max_buffered_messages` | u32 | `10` | Per-thread/lane mpsc channel capacity. Only applies to `per-thread` / `per-lane` modes. |
+| `max_batch_tokens` | u32 | `24000` | Soft token cap per ACP turn. Only applies to `per-thread` / `per-lane` modes. |
 
 ---
 
@@ -57,9 +101,13 @@ Slack adapter using Socket Mode. Requires both a Bot User OAuth Token and an App
 | `allow_all_users` | bool \| omit | auto-detect | Same behavior as Discord. |
 | `allowed_users` | string[] | `[]` | Slack user IDs (e.g. `U0123456789`). |
 | `allow_bot_messages` | string | `"off"` | Same as Discord. |
-| `trusted_bot_ids` | string[] | `[]` | Slack Bot User IDs (`U...`). Find via: click bot profile → Copy member ID. |
-| `allow_user_messages` | string | `"involved"` | Same as Discord. |
+| `trusted_bot_ids` | string[] | `[]` | Slack Bot User IDs (`U...`) or Bot IDs (`B...`). `U...` matching resolves event Bot IDs via Slack `bots.info`, so the bot token needs `users:read`. |
+| `allow_user_messages` | string | `"multibot-mentions"` | Same as Discord. |
 | `max_bot_turns` | u32 | `100` | Same as Discord. |
+| `message_processing_mode` | string | `"per-message"` | Same as Discord. See [Message Dispatch Modes](message-dispatch-modes.md). |
+| `max_buffered_messages` | u32 | `10` | Same as Discord. |
+| `max_batch_tokens` | u32 | `24000` | Same as Discord. |
+| `assistant_mode` | bool | `true` | Use `assistant.threads.setStatus` for status indicators instead of emoji reactions, and native content streaming via `chat.startStream`/`appendStream`/`stopStream` instead of the post+edit loop. Native streaming is suppressed when another bot is present in the thread. Requires an AI-app Slack app with `assistant:write` — set to `false` for non-AI Slack apps to keep emoji-reaction status. When native streaming is active, the `reply_to` output directive is bypassed — the streamed message is itself the in-thread reply. |
 
 ---
 
@@ -77,6 +125,13 @@ Custom Gateway adapter for platforms like Telegram, LINE, Feishu/Lark, and Googl
 | `allowed_channels` | string[] | `[]` | Chat/group IDs to allow. Only checked when `allow_all_channels` resolves to false. |
 | `allow_all_users` | bool \| omit | auto-detect | `true` = any user; `false` = only `allowed_users`. Omitted = inferred from list. |
 | `allowed_users` | string[] | `[]` | User IDs to allow. Only checked when `allow_all_users` resolves to false. |
+| `allow_bot_messages` | bool | `false` | Allow messages from bots. Unlike Discord/Slack (which use an enum with `"off"`/`"mentions"`/`"all"`), the gateway adapter uses a simple boolean: `true` = allow all bots, `false` = block (unless in `trusted_bot_ids`). |
+| `trusted_bot_ids` | string[] | `[]` | Bot IDs that bypass the bot filter even when `allow_bot_messages = false`. |
+| `streaming` | bool | `false` | Enable streaming (typewriter) mode — requires the gateway platform to support message editing. |
+| `streaming_placeholder` | bool | `true` | Show "…" placeholder at streaming start. Set `false` for platforms using drafts (e.g. Telegram Rich Messages). |
+| `message_processing_mode` | string | `"per-message"` | Same as Discord. See [Message Dispatch Modes](message-dispatch-modes.md). |
+| `max_buffered_messages` | u32 | `10` | Same as Discord. |
+| `max_batch_tokens` | u32 | `24000` | Same as Discord. |
 
 ---
 
@@ -84,15 +139,31 @@ Custom Gateway adapter for platforms like Telegram, LINE, Feishu/Lark, and Googl
 
 The AI agent subprocess that OpenAB spawns to handle messages via ACP.
 
+> **This entire section is optional.** If omitted, `command` and `args` default from `$OPENAB_AGENT_COMMAND` (e.g. `"opencode acp"` — first token is command, rest are args). Each Docker image sets this env var so you typically don't need an `[agent]` block unless you want to override `env` or `args`.
+
+**Resolution priority:** config `[agent].command`/`args` > `$OPENAB_AGENT_COMMAND` > `"openab-agent"`
+
+> **Partial override rule:** Setting `command` without `args` resets args to `[]`. This prevents a custom command from inheriting the env var's args. To keep env-var args with a custom command, set both fields explicitly.
+
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `command` | string | *required* | Agent binary (e.g. `kiro-cli`, `claude`, `codex`, `gemini`, `copilot`, `opencode`, `cursor-agent`). |
-| `args` | string[] | `[]` | CLI arguments passed to the agent. |
-| `working_dir` | string | `"/tmp"` | Working directory for the agent process. |
-| `env` | map | `{}` | Extra environment variables (e.g. `{ ANTHROPIC_API_KEY = "${ANTHROPIC_API_KEY}" }`). |
+| `command` | string | from `$OPENAB_AGENT_COMMAND` or `"openab-agent"` | Agent binary. Optional — defaults from image env var. |
+| `args` | string[] | from `$OPENAB_AGENT_COMMAND` or `[]` | CLI arguments. Defaults to env var args only when `command` is also defaulted. |
+| `working_dir` | string | `$HOME` | Working directory for the agent process. Optional — defaults to container's `$HOME`. |
+| `env` | map | `{}` | Extra environment variables (e.g. `{ OPENAI_API_KEY = "${OPENAI_API_KEY}" }`). |
 | `inherit_env` | string[] | `[]` | Env var names to inherit from the OAB process (e.g. vars injected via K8s `envFrom`). Keys in `env` take precedence. |
 
 > **Default inherited vars:** After `env_clear()`, the agent always receives `HOME`, `PATH`, and `USER` (on Windows: `USERPROFILE`, `USERNAME`, `PATH`, `SystemRoot`, `SystemDrive`). Use `inherit_env` to pass additional vars beyond this baseline.
+
+### Authentication
+
+Each image sets `OPENAB_AGENT_AUTH_COMMAND` with the correct auth command. To authenticate any agent:
+
+```bash
+kubectl exec -it deployment/openab-<name> -- sh -c "$OPENAB_AGENT_AUTH_COMMAND"
+```
+
+This works for all agents regardless of backend — no need to remember the specific auth command.
 
 ### Agent examples
 
@@ -105,15 +176,15 @@ working_dir = "/home/agent"
 
 # Claude Code
 [agent]
-command = "claude"
-args = ["--acp"]
+command = "claude-agent-acp"
+args = []
 working_dir = "/home/node"
-env = { ANTHROPIC_API_KEY = "${ANTHROPIC_API_KEY}" }
+# Auth: kubectl exec -it deploy/openab-claude -- claude auth login
+# Credentials persist in HOME PVC across restarts. See docs/claude-code.md.
 
 # Codex
 [agent]
-command = "codex"
-args = ["--acp"]
+command = "codex-acp"
 working_dir = "/home/node"
 env = { OPENAI_API_KEY = "${OPENAI_API_KEY}" }
 
@@ -136,10 +207,20 @@ command = "opencode"
 args = ["acp"]
 working_dir = "/home/node"
 
+# Pi Agent
+[agent]
+command = "pi-acp"
+working_dir = "/home/node"
+
 # Cursor Agent
 [agent]
 command = "cursor-agent"
 args = ["acp", "--model", "auto", "--workspace", "/home/agent"]
+working_dir = "/home/agent"
+
+# Hermes Agent
+[agent]
+command = "hermes-acp"
 working_dir = "/home/agent"
 ```
 
@@ -153,6 +234,136 @@ Session pool settings for managing concurrent agent sessions.
 |-----|------|---------|-------------|
 | `max_sessions` | usize | `10` | Maximum number of concurrent agent sessions. When full, the oldest idle session is suspended (recoverable); if all sessions are busy, new requests are rejected. |
 | `session_ttl_hours` | u64 | `4` | Session time-to-live in hours. Idle sessions are reclaimed after this period. The example config uses `24`. |
+
+---
+
+## `[hooks]`
+
+Lifecycle hooks that run at specific points during the container lifecycle. See [hooks.md](hooks.md) for full documentation and examples.
+
+### `[hooks.pre_seed]`
+
+Downloads and extracts archives from S3 before `pre_boot`. Seeds the agent environment with configs, tools, and shared memory without requiring AWS CLI in the image.
+
+> `pre-seed` is enabled by default. No feature flag needed.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `sources` | string[] | `[]` | S3 URIs of archives (`.zip`, `.tar.gz`, `.tgz`). Max 5. Extracted in order; later layers overwrite earlier ones. |
+| `target` | string | `$HOME` | Extraction target directory. |
+| `max_bytes` | u64 | `104857600` | Max compressed archive size in bytes (100 MiB). Rejects downloads exceeding this. |
+| `timeout_seconds` | u64 | `300` | Per-source download+extract timeout in seconds. |
+| `on_failure` | string | `"abort"` | `"abort"` exits openab; `"warn"` logs and continues. |
+| `region` | string | — | Override AWS region for S3 access. |
+| `endpoint_url` | string | — | Override S3 endpoint URL (for LocalStack, VPC endpoints). |
+
+**Credential resolution** uses the standard AWS provider chain (same as `config-s3` and `secrets-aws`):
+environment variables, shared credentials, IRSA / EKS Pod Identity, ECS task role.
+
+**Integrity verification:** If S3 objects are uploaded with `--checksum-algorithm SHA256`, OpenAB automatically verifies the checksum on download. No config needed — see [hooks.md](hooks.md) for details.
+
+```toml
+[hooks.pre_seed]
+sources = [
+  "s3://my-bucket/base-env.tar.gz",
+  "s3://my-bucket/shared-memory.zip",
+  "s3://my-bucket/agent-overrides.tgz",
+]
+timeout_seconds = 300
+on_failure = "abort"
+```
+
+### `[hooks.pre_boot]`
+
+Runs **before** agent pool creation. Use for bootstrapping files, syncing from S3, installing CLIs.
+
+### `[hooks.pre_shutdown]`
+
+Runs **after** pool shutdown on SIGTERM. Use for backing up state, syncing to S3.
+
+Both hooks share the same fields:
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `script` | string | — | Absolute path to an executable script. |
+| `inline` | string | — | Script content (written to temp file and executed). |
+| `url` | string | — | Remote script URL (max 1 MiB). |
+| `sha256` | string | — | Required with `url` — hex-encoded SHA-256 checksum. |
+| `timeout_seconds` | u64 | `60` | Max wall-clock seconds before the script is killed. |
+| `on_failure` | string | `"abort"` | `"abort"` exits openab; `"warn"` logs and continues. |
+
+> Exactly one of `script`, `inline`, or `url` must be set. `script` must be an absolute path. `url` requires `sha256`.
+
+```toml
+[hooks.pre_boot]
+inline = '''
+#!/bin/sh
+set -e
+aws s3 sync "$BOOTSTRAP_URI" "$HOME/"
+'''
+timeout_seconds = 120
+on_failure = "abort"
+
+[hooks.pre_shutdown]
+inline = '''
+#!/bin/sh
+aws s3 sync "$HOME/" "s3://$STATE_BUCKET/$TASK_FAMILY/" \
+  --exclude "aws-cli/*" --quiet
+'''
+timeout_seconds = 30
+on_failure = "warn"
+```
+
+---
+
+## `[secrets]`
+
+External secrets management. Secrets are resolved at boot time (after `pre_boot` hooks) and held in memory only — never written to disk. See [secrets-management.md](secrets-management.md) for full documentation.
+
+### `[secrets.refs]`
+
+Secret references. Each key maps to a provider URI. Resolved values are available as `${secrets.<key>}` in other config fields.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `<name>` | string | — | URI referencing an external secret. Supported schemes: `aws-sm://`, `exec://`. |
+
+**URI formats:**
+- `aws-sm://<secret-id>#<json-key>` — fetch from AWS Secrets Manager, extract JSON field
+- `exec://<absolute-script-path> <key> <attribute>` — run script with two arguments, read stdout
+
+### `[secrets.aws]`
+
+AWS Secrets Manager provider configuration (optional).
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `region` | string | auto | Override AWS region. Defaults to SDK credential chain (env/IMDS/IRSA). |
+| `endpoint_url` | string | — | Override endpoint URL (for LocalStack or VPC endpoints). |
+
+### `[secrets.exec]`
+
+Exec provider configuration (optional).
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `timeout_seconds` | u64 | `10` | Max seconds per script invocation before kill. |
+
+```toml
+[secrets.refs]
+discord_token = "aws-sm://openab/prod#discord_bot_token"
+openai_key    = "aws-sm://openab/prod#openai_api_key"
+github_pat    = "exec:///home/agent/.local/bin/get-secret.sh vault/openab github_pat"
+
+[secrets.aws]
+region = "ap-northeast-1"
+
+[secrets.exec]
+timeout_seconds = 15
+
+[discord]
+bot_token = "${secrets.discord_token}"
+```
 
 ---
 
@@ -192,6 +403,26 @@ Fine-tune reaction timing behavior (milliseconds).
 | `done_hold_ms` | `1500` | How long to show the done emoji before removing (if `remove_after_reply`). |
 | `error_hold_ms` | `2500` | How long to show the error emoji before removing. |
 
+### `[reactions.mapping]`
+
+Map emoji reactions to text commands. When a user reacts with a configured emoji on any message in a monitored channel, the bot treats it as if the user sent the corresponding text message.
+
+Keys can be unicode emoji or Discord/GitHub shortcodes (e.g. `:thumbsup:`). Shortcodes are resolved to unicode at config load time.
+
+```toml
+[reactions.mapping]
+"👍" = "OK"
+":thumbsdown:" = "不行"
+":arrows_counterclockwise:" = "重新 review"
+":white_check_mark:" = "approve"
+```
+
+**Requirements:**
+- Enable the `GUILD_MESSAGE_REACTIONS` intent in the Discord Developer Portal.
+- Only unicode emoji are supported (custom server emoji are ignored).
+- The bot's own reactions are always ignored (prevents feedback loops).
+- Channel/thread access control still applies — reactions in non-monitored channels are ignored.
+
 ---
 
 ## `[stt]`
@@ -205,6 +436,56 @@ Speech-to-text transcription for voice messages. Uses an OpenAI-compatible `/aud
 | `model` | string | `"whisper-large-v3-turbo"` | Model name to use for transcription. |
 | `base_url` | string | `"https://api.groq.com/openai/v1"` | Base URL of the STT API. Any OpenAI-compatible `/audio/transcriptions` endpoint works. |
 | `echo_transcript` | bool | `false` | When set to `true` and STT runs, post a `> 🎤 <transcript>` message to the thread before the agent reply so users can verify what was heard. Failures show `(transcription failed)` and add a ⚠️ reaction to the original message. |
+
+---
+
+## `[workspace]`
+
+Workspace aliases for [Control Directives](adr/control-directives.md). Users specify `[[ws:@alias]]` in their first message to set the session's working directory.
+
+```toml
+[workspace.aliases]
+openab = "~/projects/openab"
+infra  = "~/projects/infra-cdk"
+web    = "~/projects/frontend"
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `aliases` | map | `{}` | Key-value map of alias name → path. Users reference with `@` prefix: `[[ws:@openab]]`. Paths starting with `~` expand to `$HOME`. All paths must be within the bot's home directory (security boundary). |
+
+**Security:**
+- Relative paths are rejected
+- `~` expands to bot home (`$HOME`)
+- Paths are canonicalized and must be within bot home subtree
+- Symlink escapes are caught by canonicalization
+- Target must be an existing directory (not a file)
+
+---
+
+## `[ambient]`
+
+Passive channel listening with batch flush. See [ambient.md](ambient.md) for full guide.
+
+```toml
+[ambient]
+enabled = false                   # Master switch
+flush_interval_seconds = 60       # Time trigger (±20% jitter)
+flush_max_messages = 10           # Count trigger
+flush_hard_cap = 50               # Max buffer size
+max_concurrent_flushes = 3        # Global LLM concurrency limit
+flush_timeout_seconds = 120       # Safety timeout per flush
+context_window = 20               # (v2, not yet implemented)
+
+[ambient.pool]                    # (v2, not yet enforced)
+max_sessions = 5
+session_ttl_minutes = 60
+context_flushes = 3
+
+[ambient.discord]
+channels = []                     # Channel ID allowlist — and their threads (required)
+allow_bot_messages = true
+```
 
 ---
 
@@ -256,6 +537,33 @@ timezone = "UTC"
 | `thread_id` | string | `""` | Optional thread ID to post into an existing thread. |
 
 The external `cronjob.toml` uses `[[jobs]]` (same fields). See [Usercron docs](cronjob.md#usercron--hot-reload-with-cronjobtoml) for details.
+
+### Usercron-only `[[jobs]]` fields
+
+These fields are valid only in the external usercron file, for example `$HOME/.openab/cronjob.toml`. They are rejected in baseline `[[cron.jobs]]` because OpenAB only writes state back to the user-managed cron file.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `id` | string | *required with `disable_on_success`* | Stable job ID used when the scheduler writes `enabled = false` or `thread_id` back to `cronjob.toml`. |
+| `disable_on_success` | string | — | Command to run before sending the scheduled prompt. |
+| `disable_on_success_match` | string | *required with `disable_on_success`* | Marker that must appear in stdout or stderr, in addition to exit code `0`, before the job is considered complete. |
+| `disable_on_success_timeout_secs` | integer | `60` | Timeout for the completion check command. |
+| `disable_on_success_working_dir` | string | — | Working directory for the completion check command. |
+
+Example:
+
+```toml
+[[jobs]]
+id = "fix-unit-tests"
+enabled = true
+schedule = "*/10 * * * *"
+channel = "123456789"
+message = "Unit tests are still failing. Continue fixing them."
+disable_on_success = "npm test && echo OPENAB_GOAL_SUCCESS"
+disable_on_success_match = "OPENAB_GOAL_SUCCESS"
+disable_on_success_timeout_secs = 120
+disable_on_success_working_dir = "/workspace/my-project"
+```
 
 **Cron expression format:**
 
@@ -309,9 +617,13 @@ Key mapping (`values.yaml` → `config.toml`):
 | `agents.<name>.discord.allowBotMessages` | `[discord] allow_bot_messages` |
 | `agents.<name>.discord.trustedBotIds` | `[discord] trusted_bot_ids` |
 | `agents.<name>.discord.allowUserMessages` | `[discord] allow_user_messages` |
+| `agents.<name>.discord.messageProcessingMode` | `[discord] message_processing_mode` |
+| `agents.<name>.discord.maxBufferedMessages` | `[discord] max_buffered_messages` |
+| `agents.<name>.discord.maxBatchTokens` | `[discord] max_batch_tokens` |
 | `agents.<name>.slack.*` | `[slack] *` (same pattern) |
 | `agents.<name>.pool.maxSessions` | `[pool] max_sessions` |
 | `agents.<name>.pool.sessionTtlHours` | `[pool] session_ttl_hours` |
+| `agents.<name>.workspace.aliases.<alias>` | `[workspace.aliases] <alias>` |
 | `agents.<name>.reactions.enabled` | `[reactions] enabled` |
 | `agents.<name>.reactions.toolDisplay` | `[reactions] tool_display` |
 | `agents.<name>.stt.apiKey` | `[stt] api_key` |
@@ -343,3 +655,44 @@ bot_token = "${DISCORD_BOT_TOKEN}"
 ```
 
 Undefined variables resolve to an empty string.
+
+---
+
+## Unified Mode Environment Variables
+
+When running with `BUILD_MODE=unified`, the binary embeds a webhook server for gateway platforms. These env vars control its behavior:
+
+### Server
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `GATEWAY_LISTEN` | `0.0.0.0:8080` | Bind address for the embedded webhook server |
+
+### Security Gating
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `GATEWAY_ALLOW_ALL_CHANNELS` | `true` | Accept events from any channel. **Set to `false` in production** and use `GATEWAY_ALLOWED_CHANNELS`. |
+| `GATEWAY_ALLOWED_CHANNELS` | _(empty)_ | Comma-separated channel IDs to allow (when `GATEWAY_ALLOW_ALL_CHANNELS=false`) |
+| `GATEWAY_ALLOW_ALL_USERS` | `true` | Accept events from any user. **Set to `false` in production** and use `GATEWAY_ALLOWED_USERS`. |
+| `GATEWAY_ALLOWED_USERS` | _(empty)_ | Comma-separated user IDs to allow (when `GATEWAY_ALLOW_ALL_USERS=false`) |
+| `GATEWAY_ALLOW_BOT_MESSAGES` | `false` | Allow messages from all bots (for multi-agent scenarios) |
+| `GATEWAY_TRUSTED_BOT_IDS` | _(empty)_ | Comma-separated bot IDs to allow even when `GATEWAY_ALLOW_BOT_MESSAGES=false` |
+| `GATEWAY_BOT_USERNAME` | _(empty)_ | Bot's username for @mention detection in groups |
+
+### Platform Adapters
+
+Each platform is auto-enabled when its env vars are present:
+
+| Platform | Required Env Var | Optional |
+|----------|-----------------|----------|
+| Telegram | `TELEGRAM_BOT_TOKEN` | `TELEGRAM_SECRET_TOKEN`, `TELEGRAM_WEBHOOK_PATH`, `TELEGRAM_RICH_MESSAGES` |
+| LINE | `LINE_CHANNEL_SECRET` | `LINE_CHANNEL_ACCESS_TOKEN` |
+| Feishu | `FEISHU_APP_ID` | `FEISHU_WEBHOOK_PATH` |
+| Google Chat | `GOOGLE_CHAT_ENABLED=true` | `GOOGLE_CHAT_SA_KEY_JSON`, `GOOGLE_CHAT_SA_KEY_FILE`, `GOOGLE_CHAT_ACCESS_TOKEN`, `GOOGLE_CHAT_AUDIENCE`, `GOOGLE_CHAT_WEBHOOK_PATH` |
+| WeCom | `WECOM_CORP_ID` | _(see wecom config)_ |
+| Teams | `TEAMS_APP_ID` | `TEAMS_WEBHOOK_PATH` |
+
+> ⚠️ **Production checklist**: Set `GATEWAY_ALLOW_ALL_CHANNELS=false` and `GATEWAY_ALLOW_ALL_USERS=false` with explicit allowlists. The defaults are permissive for development convenience.
+>
+> ⚠️ **Google Chat JWT**: When `GOOGLE_CHAT_AUDIENCE` is unset, webhook requests are **not** verified via JWT. Set this to your Google Chat app's project number or service account email in production to enable request authentication. If `GOOGLE_CHAT_SA_KEY_FILE` is set but the file cannot be read, the adapter starts without token authentication (warn logged).

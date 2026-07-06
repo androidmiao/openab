@@ -4,28 +4,28 @@
 
 ![OpenAB banner](images/banner.jpg)
 
-A lightweight, secure, cloud-native ACP harness that bridges **Discord, Slack**, and any [Agent Client Protocol](https://github.com/anthropics/agent-protocol)-compatible coding CLI (Kiro CLI, Claude Code, Codex, Gemini, OpenCode, Copilot CLI, etc.) over stdio JSON-RPC — delivering the next-generation development experience. **Telegram, LINE, Feishu/Lark, Google Chat**, and other webhook-based platforms are supported via the standalone [Custom Gateway](gateway/).
+A lightweight, secure, cloud-native ACP harness that bridges **Discord, Slack**, and any [Agent Client Protocol](https://github.com/anthropics/agent-protocol)-compatible coding CLI (Kiro CLI, Claude Code, Codex, Gemini, OpenCode, MiMo-Code, Copilot CLI, Hermes, Grok Build, Devin, Antigravity, Pi, etc.) over stdio JSON-RPC — delivering the next-generation development experience. **Telegram, LINE, Feishu/Lark, Google Chat**, and other webhook-based platforms are supported via the standalone [Custom Gateway](crates/openab-gateway/).
 
-🪼 **Join our community!** Come say hi on Discord — we'd love to have you: **[🪼 OpenAB — Official](https://discord.gg/DmbhfDZjQS)** 🎉
+🪼 **Join our community!** Come say hi on Discord — we'd love to have you: **[🪼 OpenAB — Official](https://openab.dev/discord)** 🎉
 
 ```
-┌──────────────┐  Gateway WS   ┌──────────────┐  ACP stdio    ┌──────────────┐
-│   Discord    │◄─────────────►│              │──────────────►│  coding CLI  │
-│   User       │               │    openab    │◄── JSON-RPC ──│  (acp mode)  │
-├──────────────┤  Socket Mode  │    (Rust)    │               └──────────────┘
-│   Slack      │◄─────────────►│              │
-│   User       │               └──────┬───────┘
-├──────────────┤                      │ WebSocket (outbound)
-│   Telegram   │◄──webhook──┐         │
-│   User       │            │         │
-├──────────────┤            ▼         ▼
-│   LINE       │◄──webhook──┌──────────────────┐
-│   User       │            │  Custom Gateway  │
-├──────────────┤            │  (standalone)    │
-│  Feishu/Lark │◄───WS──────│                  │
-│   User       │            │                  │
-├──────────────┤            │                  │
-│ Google Chat  │◄──webhook──│                  │
+┌──────────────┐  Gateway WS   ┌──────────────┐  ACP stdio    ┌──────────────────┐
+│   Discord    │◄─────────────►│              │──────────────►│   coding CLI     │
+│   User       │               │    openab    │◄── JSON-RPC ──│   (acp mode)     │
+├──────────────┤  Socket Mode  │    (Rust)    │               ├──────────────────┤
+│   Slack      │◄─────────────►│              │               │ kiro-cli acp     │
+│   User       │               └──────┬───────┘               │ claude-agent-acp │
+├──────────────┤                      │  WebSocket            │ codex-acp        │
+│   Telegram   │◄──webhook──┐         │   (outbound)          │ gemini --acp     │
+│   User       │            │         │                       │ copilot --acp    │
+├──────────────┤            ▼         ▼                       │ hermes-acp       │
+│   LINE       │◄──webhook──┌──────────────────┐              │ opencode acp     │
+│   User       │            │  Custom Gateway  │              │ mimo acp         │
+├──────────────┤            │  (standalone)    │              │ grok agent stdio │
+│  Feishu/Lark │◄───WS──────│                  │              │ devin acp        │
+│   User       │            │                  │              │ agy-acp          │
+├──────────────┤            │                  │              │ pi-acp           │
+│ Google Chat  │◄──webhook──│                  │              └──────────────────┘
 │   User       │            └──────────────────┘
 └──────────────┘
 ```
@@ -37,8 +37,8 @@ A lightweight, secure, cloud-native ACP harness that bridges **Discord, Slack**,
 ## Features
 
 - **Multi-platform** — supports Discord and Slack, run one or both simultaneously
-- **Custom Gateway** — extend to Telegram, LINE, Feishu/Lark, Google Chat, MS Teams via standalone [gateway](gateway/)
-- **Pluggable agent backend** — swap between Kiro CLI, Claude Code, Codex, Gemini, OpenCode, Copilot CLI via config
+- **Custom Gateway** — extend to Telegram, LINE, Feishu/Lark, Google Chat, MS Teams via standalone [gateway](crates/openab-gateway/)
+- **Pluggable agent backend** — swap between Kiro CLI, Claude Code, Codex, Gemini, OpenCode, MiMo-Code, Copilot CLI, Hermes, Grok Build, Devin, Antigravity, Pi via config
 - **@mention trigger** — mention the bot in an allowed channel to start a conversation
 - **Thread-based multi-turn** — auto-creates threads; no @mention needed for follow-ups
 - **Multi-agent collaboration** — bot-to-bot messaging for coordinated workflows ([docs/multi-agent.md](docs/multi-agent.md))
@@ -52,6 +52,8 @@ A lightweight, secure, cloud-native ACP harness that bridges **Discord, Slack**,
 - **ACP protocol** — JSON-RPC over stdio with tool call, thinking, and permission auto-reply support
 - **Kubernetes-ready** — Dockerfile + k8s manifests with PVC for auth persistence
 - **Voice message STT** — auto-transcribes Discord voice messages via Groq, OpenAI, or local Whisper server ([docs/stt.md](docs/stt.md))
+- **Lifecycle hooks** — run custom scripts at startup (`pre_boot`) and shutdown (`pre_shutdown`) for bootstrapping, S3 sync, and state backup ([docs/hooks.md](docs/hooks.md))
+- **Tailscale integration** — join a private tailnet from an unprivileged container via lifecycle hooks, no custom image needed ([docs/tailscale.md](docs/tailscale.md))
 
 ## Quick Start
 
@@ -80,35 +82,42 @@ See [docs/discord.md](docs/discord.md) for a detailed step-by-step guide.
 <details>
 <summary><strong>Slack</strong></summary>
 
-See [docs/slack-bot-howto.md](docs/slack-bot-howto.md) for a detailed step-by-step guide.
+See [docs/slack.md](docs/slack.md) for a detailed step-by-step guide.
 
 </details>
 
 <details>
 <summary><strong>Telegram</strong> (via Custom Gateway)</summary>
 
-See [docs/telegram.md](docs/telegram.md) for the full setup guide. Requires the standalone [Custom Gateway](gateway/) service.
+See [docs/telegram.md](docs/telegram.md) for the full setup guide. Requires the standalone [Custom Gateway](crates/openab-gateway/) service.
 
 </details>
 
 <details>
 <summary><strong>LINE</strong> (via Custom Gateway)</summary>
 
-See [docs/line.md](docs/line.md) for the full setup guide. Requires the standalone [Custom Gateway](gateway/) service.
+See [docs/line.md](docs/line.md) for the full setup guide. Requires the standalone [Custom Gateway](crates/openab-gateway/) service.
 
 </details>
 
 <details>
 <summary><strong>Feishu/Lark</strong> (via Custom Gateway)</summary>
 
-See [docs/feishu.md](docs/feishu.md) for the full setup guide. Requires the standalone [Custom Gateway](gateway/) service. Supports WebSocket long-connection (default, no public URL needed) and HTTP webhook fallback.
+See [docs/feishu.md](docs/feishu.md) for the full setup guide. Requires the standalone [Custom Gateway](crates/openab-gateway/) service. Supports WebSocket long-connection (default, no public URL needed) and HTTP webhook fallback.
 
 </details>
 
 <details>
 <summary><strong>Google Chat</strong> (via Custom Gateway)</summary>
 
-See [docs/google-chat.md](docs/google-chat.md) for the full setup guide. Requires the standalone [Custom Gateway](gateway/) service.
+See [docs/google-chat.md](docs/google-chat.md) for the full setup guide. Requires the standalone [Custom Gateway](crates/openab-gateway/) service.
+
+</details>
+
+<details>
+<summary><strong>WeCom (企业微信)</strong> (via Custom Gateway)</summary>
+
+See [docs/wecom.md](docs/wecom.md) for the full setup guide. Requires the standalone [Custom Gateway](crates/openab-gateway/) service.
 
 </details>
 
@@ -159,10 +168,39 @@ The bot creates a thread. After that, just type in the thread — no @mention ne
 | Codex | `codex-acp` | [@zed-industries/codex-acp](https://github.com/zed-industries/codex-acp) | [docs/codex.md](docs/codex.md) |
 | Gemini | `gemini --acp` | Native | [docs/gemini.md](docs/gemini.md) |
 | OpenCode | `opencode acp` | Native | [docs/opencode.md](docs/opencode.md) |
+| MiMo-Code | `mimo acp` | Native | [docs/mimocode.md](docs/mimocode.md) |
 | Copilot CLI ⚠️ | `copilot --acp --stdio` | Native | [docs/copilot.md](docs/copilot.md) |
 | Cursor | `cursor-agent acp` | Native | [docs/cursor.md](docs/cursor.md) |
+| Hermes Agent | `hermes-acp` | Native | [docs/hermes.md](docs/hermes.md) |
+| Grok Build | `grok agent stdio` | Native | [docs/grok.md](docs/grok.md) |
+| Devin | `devin acp` | Native | [docs/devin.md](docs/devin.md) |
+| Antigravity | `agy-acp` | [agy-acp](agy-acp/) | [docs/antigravity.md](docs/antigravity.md) |
+| Pi | `pi-acp` | [pi-acp](https://www.npmjs.com/package/pi-acp) | [docs/pi.md](docs/pi.md) |
+| **Native Agent** | `openab-agent` | Built-in (Rust) | [docs/native-agent.md](docs/native-agent.md) |
 
 > 🔧 Running multiple agents? See [docs/multi-agent.md](docs/multi-agent.md)
+
+## AgentCore Runtime
+
+Run any coding agent remotely on [Amazon Bedrock AgentCore](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime.html) — no CLI bundled in the OAB image.
+
+```
+┌─────────┐       ┌─────────┐        ┌───────────────┐         ┌──────────────────────────┐
+│ Discord │       │         │  ACP   │               │  AWS    │   AgentCore Runtime      │
+│  Slack  │──────▶│   OAB   │───────▶│ agentcore-acp │──────▶  │   ┌──────────────────┐   │
+│Telegram │       │         │ stdio  │   (adapter)   │  SDK    │   │ Firecracker μVM  │   │
+└─────────┘       └─────────┘        └───────────────┘         │   │  Kiro / Claude…  │   │
+                                                               │   │  /mnt/workspace  │   │
+                                                               │   └──────────────────┘   │
+                                                               └──────────────────────────┘
+```
+
+```toml
+[agentcore]
+runtime_arn = "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/my-agent"
+```
+
+Smaller image (~50MB), persistent filesystem, isolated microVMs, pay-per-use. See [docs/agentcore.md](docs/agentcore.md) for full setup.
 
 ## Configuration Reference
 
@@ -181,10 +219,8 @@ allowed_channels = ["C0123456789"]   # channel ID allowlist (empty = allow all)
 # allowed_users = ["U0123456789"]    # user ID allowlist (empty = allow all)
 
 [agent]
-command = "kiro-cli"                  # CLI command
-args = ["acp", "--trust-all-tools"]   # ACP mode args
-working_dir = "/tmp"                  # agent working directory
-env = {}                              # extra env vars passed to the agent
+# command, args, and working_dir default from OPENAB_AGENT_COMMAND and $HOME
+# env = { OPENAI_API_KEY = "${OPENAI_API_KEY}" }
 
 [pool]
 max_sessions = 10                     # max concurrent sessions
@@ -229,6 +265,22 @@ kubectl apply -f k8s/deployment.yaml
 | `k8s/configmap.yaml` | `config.toml` mounted at `/etc/openab/` |
 | `k8s/secret.yaml` | `DISCORD_BOT_TOKEN` injected as env var |
 | `k8s/pvc.yaml` | Persistent storage for auth + settings |
+
+## AWS ECS Deployment
+
+Prefer AWS-native infrastructure over Kubernetes? [`oabctl`](operator/) is a
+CLI that provisions and manages OpenAB agents on Amazon ECS Fargate — one
+command bootstraps the cluster/IAM/S3/networking, and one command deploys an
+agent, including Telegram/LINE webhook ingress (API Gateway → VPC Link →
+Cloud Map) provisioned automatically.
+
+```bash
+oabctl bootstrap                            # one-time infra setup
+oabctl create my-bot && oabctl apply -f my-bot/manifest.yaml --wait
+```
+
+See **[docs/oabctl.md](docs/oabctl.md)** for the full guide — installation,
+manifest schema, ingress/webhooks, secrets, and bootstrap.
 
 ## Inspired By
 

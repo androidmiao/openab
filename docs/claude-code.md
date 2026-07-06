@@ -17,20 +17,38 @@ helm install openab openab/openab \
   --set agents.kiro.enabled=false \
   --set agents.claude.discord.botToken="$DISCORD_BOT_TOKEN" \
   --set-string 'agents.claude.discord.allowedChannels[0]=YOUR_CHANNEL_ID' \
-  --set agents.claude.image=ghcr.io/openabdev/openab-claude:latest \
   --set agents.claude.command=claude-agent-acp \
-  --set agents.claude.workingDir=/home/node
+  --set agents.claude.workingDir=/home/node \
+  --set image.tag=beta
 ```
 
 > Set `agents.kiro.enabled=false` to disable the default Kiro agent.
+
+### Image Tag
+
+Use `--set image.tag=<version>` to set the image version globally.
+The chart auto-appends `-<agent>` to produce the final tag (see [image-tags.md](image-tags.md) for full details).
+
+| Tag | Resolves to | Description |
+|-----|-------------|-------------|
+| `beta` | `beta-claude` | Floating beta channel (latest pre-release) |
+| `0.9.0-beta.2` | `0.9.0-beta.2-claude` | Pinned to exact version |
+| `0.9` | `0.9-claude` | Latest patch in minor (floating) |
+| `stable` | `stable-claude` | Floating stable channel |
+
+To override a single agent's image instead of the global tag:
+```bash
+--set agents.claude.image=ghcr.io/openabdev/openab:beta-claude
+```
+
+> ⚠️ There is no `latest` tag. Use `beta` or `stable`, or pin to an exact version.
 
 ## Manual config.toml
 
 ```toml
 [agent]
-command = "claude-agent-acp"
-args = []
-working_dir = "/home/node"
+# command defaults from OPENAB_AGENT_COMMAND="claude"
+# Only override if you need non-default behavior
 ```
 
 ## Authentication
@@ -38,7 +56,7 @@ working_dir = "/home/node"
 Sign in interactively using the OAuth device flow. Credentials are stored on disk (persisted via PVC across pod restarts):
 
 ```bash
-kubectl exec -it deployment/openab-claude -- claude auth login
+kubectl exec -it deployment/openab-claude -- sh -c "$OPENAB_AGENT_AUTH_COMMAND"
 ```
 
 After authenticating, restart the pod so the bot process loads the new credentials:

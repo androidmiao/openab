@@ -53,12 +53,6 @@ jobs:
                 continue;
               }
 
-              // Skip if closing-soon — contributor has incomplete work
-              if (labels.includes('closing-soon')) {
-                console.log(`#${prNumber} — closing-soon, skipping`);
-                continue;
-              }
-
               // Skip if has merge conflicts or already labeled needs-rebase
               if (pr.mergeable === false || labels.includes('needs-rebase')) {
                 console.log(`#${prNumber} — has conflicts or needs-rebase, skipping`);
@@ -68,6 +62,12 @@ jobs:
               // Skip if wontfix or not-planned
               if (labels.includes('wontfix') || labels.includes('not-planned')) {
                 console.log(`#${prNumber} — wontfix/not-planned, skipping`);
+                continue;
+              }
+
+              // Skip if closing-soon — don't override stale-close workflow
+              if (labels.includes('closing-soon')) {
+                console.log(`#${prNumber} — closing-soon, skipping`);
                 continue;
               }
 
@@ -84,7 +84,21 @@ jobs:
               const ciRed = status.state === 'failure'
                 || checks.check_runs.some(c => c.conclusion === 'failure');
               if (ciRed) {
-                console.log(`#${prNumber} — CI failing, skipping`);
+                if (labels.includes(MAINTAINER)) {
+                  await github.rest.issues.removeLabel({
+                    ...context.repo,
+                    issue_number: prNumber,
+                    name: MAINTAINER
+                  }).catch(() => {});
+                }
+                if (!labels.includes(CONTRIBUTOR)) {
+                  await github.rest.issues.addLabels({
+                    ...context.repo,
+                    issue_number: prNumber,
+                    labels: [CONTRIBUTOR]
+                  });
+                }
+                console.log(`#${prNumber} — CI failing, flipped to ${CONTRIBUTOR}`);
                 continue;
               }
 

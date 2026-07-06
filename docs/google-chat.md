@@ -1,5 +1,37 @@
 # Google Chat Setup
 
+
+> **Unified Mode (v0.9.0+):** The OAB binary now embeds the google-chat adapter directly. Set `GOOGLE_CHAT_ENABLED=true` as an env var — no separate gateway container or `[gateway]` config needed. See [Telegram docs](telegram.md#unified-mode-recommended) for the pattern.
+
+### Unified Config (Kiro + google-chat)
+
+**Minimal:**
+
+```toml
+[agent]
+env = { KIRO_API_KEY = "${KIRO_API_KEY}" }
+```
+
+**Recommended:**
+
+```toml
+[agent]
+env = { KIRO_API_KEY = "${KIRO_API_KEY}" }
+
+[pool]
+max_sessions = 3
+session_ttl_hours = 1
+
+[reactions]
+tool_display = "compact"
+
+[markdown]
+tables = "off"
+```
+
+Set `GOOGLE_CHAT_ENABLED=true` (and related platform env vars) on the container. No `[gateway]` needed.
+
+
 Connect a Google Chat app to OpenAB via the Custom Gateway.
 
 ```
@@ -118,9 +150,6 @@ allow_all_channels = true
 allow_all_users = true
 
 [agent]
-command = "kiro-cli"
-args = ["acp", "--trust-all-tools"]
-working_dir = "/home/agent"
 ```
 
 ## Features
@@ -143,11 +172,17 @@ working_dir = "/home/agent"
   - Inline code, fenced code blocks: pass through unchanged
   - Tables and other unsupported syntax pass through as-is
 - **Streaming (edit_message)** — when OAB streaming is enabled, the bot edits its initial reply in-place as tokens arrive (typewriter effect)
+- **Inbound attachments** — image, text file, and audio attachments are downloaded via Google Chat Media API and stored to `~/.openab/media/inbound/<uuid>` (colocate filesystem store):
+  - Images: resized to ≤1200px JPEG (q75); GIFs preserved. Max 10 MB.
+  - Text files: only known text extensions (`.txt`, `.md`, `.json`, `.py`, `.rs`, etc.). Max 512 KB.
+  - Audio: forwarded as-is for STT processing by core. Max 25 MB.
+  - Drive-sourced attachments are skipped (require separate Drive API integration).
 
 ### Not Supported
 
 - **Reactions** — Google Chat API does not support message reactions on behalf of bots
-- **File/image attachments** — not yet implemented
+- **Outbound attachments** — bot cannot send image/file attachments back to the user yet
+- **Drive-linked attachments** — only `UPLOADED_CONTENT` source is handled; `DRIVE_FILE` source skipped
 
 ## Environment Variables (Gateway)
 
