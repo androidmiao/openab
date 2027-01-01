@@ -1,4 +1,7 @@
-use crate::acp::protocol::ConfigOption;
+mod task_policy;
+pub use task_policy::TaskPolicy;
+
+use crate::acp::protocol::{ConfigOption, UsageReport};
 use crate::acp::ContentBlock;
 use crate::adapter::{AdapterRouter, ChannelRef, ChatAdapter, MessageRef, SenderContext};
 use crate::bot_turns::{BotTurnTracker, TurnAction, TurnSeverity, BOT_TURN_LIMIT_WARNING_PREFIX};
@@ -7,12 +10,13 @@ use crate::dispatch::DispatchTarget;
 use crate::format;
 use crate::media;
 use crate::remind::{self, ReminderStore};
+use crate::trust::l3_gate_applies;
 use async_trait::async_trait;
 use serenity::builder::{
     CreateActionRow, CreateAttachment, CreateButton, CreateCommand, CreateCommandOption,
-    CreateInteractionResponse, CreateInteractionResponseFollowup, CreateInteractionResponseMessage,
-    CreateSelectMenu, CreateSelectMenuKind, CreateSelectMenuOption, CreateThread, EditChannel,
-    EditMessage, GetMessages,
+    CreateEmbed, CreateEmbedFooter, CreateInteractionResponse, CreateInteractionResponseFollowup,
+    CreateInteractionResponseMessage, CreateSelectMenu, CreateSelectMenuKind,
+    CreateSelectMenuOption, CreateThread, EditChannel, EditMessage, GetMessages,
 };
 use serenity::http::Http;
 use serenity::model::application::ButtonStyle;
@@ -35,6 +39,26 @@ const PARTICIPATION_CACHE_MAX: usize = 1000;
 
 /// Discord StringSelectMenu hard limit on options.
 const SELECT_MENU_PAGE_SIZE: usize = 25;
+
+/// Discord caps select menu option labels and descriptions at 100
+/// characters; anything longer makes the entire interaction response fail
+/// with "Invalid Form Body", which surfaces to users as "The application
+/// did not respond". (Hit in the wild when a backend model description
+/// exceeded the cap.)
+const SELECT_OPTION_TEXT_MAX: usize = 100;
+
+/// Truncate to at most `max` characters (not bytes — Discord counts
+/// characters, and slicing on a byte boundary would panic on multi-byte
+/// UTF-8). Appends '…' when truncated.
+fn truncate_for_discord(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
 
 /// Avoid unbounded Discord history exports from very large threads.
 const THREAD_EXPORT_MESSAGE_LIMIT: usize = 5000;
@@ -213,8 +237,12 @@ pub struct Handler {
     pub allowed_users: HashSet<u64>,
     pub stt_config: SttConfig,
     pub adapter: OnceLock<Arc<dyn ChatAdapter>>,
+    /// Optional filestore for uploading file attachments.
+    #[cfg(feature = "filestore")]
+    pub filestore: Option<Arc<crate::filestore::Filestore>>,
     pub allow_bot_messages: AllowBots,
     pub trusted_bot_ids: HashSet<u64>,
+    pub task_policy: TaskPolicy,
     pub allow_user_messages: AllowUsers,
     /// Role IDs that trigger the bot (same as direct @mention).
     pub allowed_role_ids: HashSet<u64>,
@@ -461,6 +489,18 @@ impl EventHandler for Handler {
                     .iter()
                     .any(|r| self.allowed_role_ids.contains(&r.get())));
 
+        // Another bot was @mentioned in this message (#1653). Used to stay
+        // silent on the transition turn that first pulls a second bot into a
+        // 1:1 thread, and to disable streaming when both bots are mentioned
+        // in multibot-mentions mode. Deliberately not persisted: the thread
+        // flips to multibot via the early author check when the other bot
+        // actually posts, so mentioning a non-responding bot does not
+        // permanently change gating or persistence behaviour.
+        let other_bot_mentioned = mentions_other_bot(
+            msg.mentions.iter().map(|u| (u.bot, u.id.get())),
+            bot_id.get(),
+        );
+
         // Early-gating optimization for bot messages to avoid unnecessary
         // async/HTTP thread detection calls when ambient mode is inactive and
         // the bot would gate it out anyway. (#1197 regression safety)
@@ -525,6 +565,16 @@ impl EventHandler for Handler {
             }
         };
 
+        // Inspect before either ambient path can consume a control request.
+        let prompt = resolve_mentions(&msg.content, bot_id, &self.allowed_role_ids);
+        let (prompt, task_options) = match self.task_policy.inspect(&msg, bot_id, prompt) {
+            Ok(parsed) => parsed,
+            Err(reason) => {
+                task_policy::audit(&msg, bot_id, None, None, reason);
+                return;
+            }
+        };
+
         // Check if message is in an ambient context (resolved early so bot
         // messages destined for ambient can bypass discord-level bot gating).
         let in_ambient_context = self.ambient.as_ref().is_some_and(|ambient| {
@@ -545,7 +595,6 @@ impl EventHandler for Handler {
                 if !ambient.allow_bot_messages() {
                     debug!(channel_id = %msg.channel_id, bot_id = %msg.author.id, "ambient early-route: bot msg rejected (allow_bot_messages=false)");
                 } else {
-                    let prompt = resolve_mentions(&msg.content, bot_id, &self.allowed_role_ids);
                     if prompt.is_empty() && msg.attachments.is_empty() {
                         return;
                     }
@@ -707,8 +756,6 @@ impl EventHandler for Handler {
                     if msg.author.bot && !ambient.allow_bot_messages() {
                         return;
                     }
-
-                    let prompt = resolve_mentions(&msg.content, bot_id, &self.allowed_role_ids);
                     if prompt.is_empty() && msg.attachments.is_empty() {
                         return;
                     }
@@ -778,6 +825,10 @@ impl EventHandler for Handler {
                     if !in_thread {
                         return;
                     }
+                    if other_bot_mentioned {
+                        tracing::debug!(channel_id = %msg.channel_id, "another bot @mentioned, requiring @mention");
+                        return;
+                    }
                     let (involved, other_bot) = if bot_owns_thread {
                         // Still need to check for other bots
                         let (_, other) = self
@@ -812,7 +863,17 @@ impl EventHandler for Handler {
             return;
         }
 
-        let prompt = resolve_mentions(&msg.content, bot_id, &self.allowed_role_ids);
+        if let Some(options) = &task_options {
+            if is_dm
+                || is_structural_thread != structural_parent_id.is_some()
+                || !self
+                    .task_policy
+                    .authorize(&msg, bot_id, structural_parent_id, options)
+            {
+                task_policy::audit(&msg, bot_id, None, Some(options), "denied_or_replayed");
+                return;
+            }
+        }
 
         // No text and no attachments → skip
         if prompt.is_empty() && msg.attachments.is_empty() {
@@ -890,18 +951,35 @@ impl EventHandler for Handler {
                 }
                 // Pre-check with Discord-reported size (fast path, avoids unnecessary download).
                 // Running total uses actual downloaded bytes for accurate accounting.
-                if text_file_bytes + u64::from(attachment.size) > TEXT_TOTAL_CAP {
+                // When filestore is configured, skip the cap for files > 512KB (they'll
+                // be uploaded to S3, not inlined).
+                let attachment_size = u64::from(attachment.size);
+                #[cfg(feature = "filestore")]
+                let skip_cap = self.filestore.is_some() && attachment_size > crate::media::TEXT_INLINE_LIMIT;
+                #[cfg(not(feature = "filestore"))]
+                let skip_cap = false;
+                if !skip_cap && text_file_bytes + attachment_size > TEXT_TOTAL_CAP {
                     tracing::warn!(filename = %attachment.filename, total = text_file_bytes, "text attachments total exceeds 1MB cap, skipping remaining");
                     continue;
                 }
-                if let Some((block, actual_bytes)) = media::download_and_read_text_file(
+                #[cfg(feature = "filestore")]
+                let text_file_result = media::download_and_read_text_file(
                     &attachment.url,
                     &attachment.filename,
-                    u64::from(attachment.size),
+                    attachment_size,
+                    None,
+                    self.filestore.as_deref(),
+                )
+                .await;
+                #[cfg(not(feature = "filestore"))]
+                let text_file_result = media::download_and_read_text_file(
+                    &attachment.url,
+                    &attachment.filename,
+                    attachment_size,
                     None,
                 )
-                .await
-                {
+                .await;
+                if let Some((block, actual_bytes)) = text_file_result {
                     text_file_bytes += actual_bytes;
                     text_file_count += 1;
                     debug!(filename = %attachment.filename, "adding text file attachment");
@@ -943,6 +1021,26 @@ impl EventHandler for Handler {
                                 &attachment.url,
                             ));
                         }
+                        // For all other unsupported formats (PDF, ZIP, binary, etc.):
+                        // upload to filestore if available so the agent gets a presigned URL.
+                        #[cfg(feature = "filestore")]
+                        if !media::is_video_file(
+                            &attachment.filename,
+                            attachment.content_type.as_deref(),
+                        ) {
+                            if let Some(ref fs) = self.filestore {
+                                if let Some((block, _)) = media::download_and_upload_any_file(
+                                    &attachment.url,
+                                    &attachment.filename,
+                                    u64::from(attachment.size),
+                                    attachment.content_type.as_deref(),
+                                    None,
+                                    fs,
+                                ).await {
+                                    extra_blocks.push(block);
+                                }
+                            }
+                        }
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -983,6 +1081,20 @@ impl EventHandler for Handler {
             }
         };
 
+        if let Some(options) = &task_options {
+            let allowed = task_policy::route_matches(&msg, structural_parent_id, &thread_channel);
+            task_policy::audit(
+                &msg,
+                bot_id,
+                Some(&thread_channel),
+                Some(options),
+                if allowed { "allowed" } else { "route_denied" },
+            );
+            if !allowed {
+                return;
+            }
+        }
+
         // Notify user if any images couldn't be processed.
         if !failed_image_files.is_empty() {
             let file_list = failed_image_files
@@ -1002,11 +1114,19 @@ impl EventHandler for Handler {
 
         let trigger_msg = discord_msg_ref(&msg);
 
-        // Per-thread streaming: check if another bot is present in this thread
-        let other_bot_present_flag = {
-            let cache = self.multibot_threads.lock().await;
-            cache.contains_key(&msg.channel_id.to_string())
-        } || self.multibot_cache.is_multibot(&msg.channel_id.to_string());
+        // Per-thread streaming: check if another bot is present in this
+        // thread, or co-mentioned on this turn in multibot-mentions mode
+        // (non-DM). Scoped to that mode so Involved/Mentions turns and DMs
+        // keep pre-#1653 streaming and narration behaviour.
+        let mention_suppress = !is_dm
+            && other_bot_mentioned
+            && self.allow_user_messages == AllowUsers::MultibotMentions;
+        let other_bot_present_flag = mention_suppress
+            || {
+                let cache = self.multibot_threads.lock().await;
+                cache.contains_key(&msg.channel_id.to_string())
+            }
+            || self.multibot_cache.is_multibot(&msg.channel_id.to_string());
 
         // Backfill thread_id: when OAB just created a new thread, the sender
         // was built before the thread existed. Patch it so the agent sees
@@ -1064,20 +1184,17 @@ impl EventHandler for Handler {
             }
             let sender_json = serde_json::to_string(&sender).unwrap();
             let thread_key = dispatcher.key("discord", &thread_channel.channel_id, &sender_id);
-            let estimated_tokens = crate::dispatch::estimate_tokens(&prompt, &extra_blocks);
-            let buf_msg = crate::dispatch::BufferedMessage {
+            let mut buf_msg = crate::dispatch::BufferedMessage::new(
                 sender_json,
                 sender_name,
                 prompt,
                 extra_blocks,
                 trigger_msg,
-                arrived_at: std::time::Instant::now(),
-                estimated_tokens,
-                other_bot_present: other_bot_present_flag,
-                recipient: None, // Slack-only (assistant mode); N/A for Discord
-            };
+            );
+            buf_msg.task_options = task_options;
+            buf_msg.other_bot_present = other_bot_present_flag;
             if let Err(e) = dispatcher
-                .submit(thread_key, thread_channel, adapter, buf_msg)
+                .enqueue(thread_key, thread_channel, adapter, buf_msg)
                 .await
             {
                 error!("dispatcher submit error: {e}");
@@ -1107,6 +1224,12 @@ impl EventHandler for Handler {
         let prompt = match mapping.get(&emoji_str) {
             Some(text) => text.clone(),
             None => return, // emoji not mapped
+        };
+
+        // Reaction mappings have no direct, authenticated task header.
+        let prompt = match crate::directives::task_ingress(prompt, self.task_policy.enabled()) {
+            Ok((body, None)) => body,
+            _ => return,
         };
 
         let user_id = match reaction.user_id {
@@ -1305,18 +1428,14 @@ impl EventHandler for Handler {
             let sender_name_clone = sender.sender_name.clone();
             let sender_json = serde_json::to_string(&sender).unwrap();
             let thread_key = dispatcher.key("discord", &thread_channel.channel_id, &sender_id);
-            let estimated_tokens = crate::dispatch::estimate_tokens(&prompt, &[]);
-            let buf_msg = crate::dispatch::BufferedMessage {
+            let mut buf_msg = crate::dispatch::BufferedMessage::new(
                 sender_json,
-                sender_name: sender_name_clone,
+                sender_name_clone,
                 prompt,
-                extra_blocks: Vec::new(),
+                Vec::new(),
                 trigger_msg,
-                arrived_at: std::time::Instant::now(),
-                estimated_tokens,
-                other_bot_present,
-                recipient: None,
-            };
+            );
+            buf_msg.other_bot_present = other_bot_present;
 
             if let Err(e) = dispatcher
                 .submit(thread_key, thread_channel, adapter, buf_msg)
@@ -1333,6 +1452,8 @@ impl EventHandler for Handler {
         // Build the shared command list once.
         let commands = vec![
             CreateCommand::new("models").description("Select the AI model for this session"),
+            CreateCommand::new("effort")
+                .description("Select the reasoning effort for this session"),
             CreateCommand::new("agents").description("Select the agent mode for this session"),
             CreateCommand::new("cancel").description("Cancel the current operation"),
             CreateCommand::new("cancel-all")
@@ -1357,6 +1478,8 @@ impl EventHandler for Handler {
                 ).required(true)),
             CreateCommand::new("auth")
                 .description("Authenticate the backend agent (device flow)"),
+            CreateCommand::new("usage")
+                .description("Show backend account usage and billing information"),
             CreateCommand::new("export-thread")
                 .description("Download this thread as a text file")
                 .add_option(CreateCommandOption::new(
@@ -1423,12 +1546,13 @@ impl EventHandler for Handler {
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
         match interaction {
             Interaction::Command(cmd) if cmd.data.name == "models" => {
-                self.handle_config_command(&ctx, &cmd, "model", "model")
-                    .await;
+                self.handle_config_command(&ctx, &cmd, "model").await;
+            }
+            Interaction::Command(cmd) if cmd.data.name == "effort" => {
+                self.handle_config_command(&ctx, &cmd, "thought_level").await;
             }
             Interaction::Command(cmd) if cmd.data.name == "agents" => {
-                self.handle_config_command(&ctx, &cmd, "agent", "agent")
-                    .await;
+                self.handle_config_command(&ctx, &cmd, "agent").await;
             }
             Interaction::Command(cmd) if cmd.data.name == "cancel" => {
                 self.handle_cancel_command(&ctx, &cmd).await;
@@ -1448,6 +1572,9 @@ impl EventHandler for Handler {
             Interaction::Command(cmd) if cmd.data.name == "auth" => {
                 self.handle_auth_command(&ctx, &cmd).await;
             }
+            Interaction::Command(cmd) if cmd.data.name == "usage" => {
+                self.handle_usage_command(&ctx, &cmd).await;
+            }
             Interaction::Component(comp) if comp.data.custom_id.starts_with("acp_config_") => {
                 self.handle_config_select(&ctx, &comp).await;
             }
@@ -1460,6 +1587,15 @@ impl EventHandler for Handler {
 }
 
 // --- Slash command & interaction handlers ---
+
+fn config_category_label(category: &str) -> Option<&'static str> {
+    match category {
+        "model" => Some("model"),
+        "agent" => Some("agent"),
+        "thought_level" => Some("reasoning effort"),
+        _ => None,
+    }
+}
 
 impl Handler {
     /// Build a Discord select menu from ACP configOptions with the given category.
@@ -1488,9 +1624,12 @@ impl Handler {
             .skip(page * SELECT_MENU_PAGE_SIZE)
             .take(SELECT_MENU_PAGE_SIZE)
             .map(|o| {
-                let mut item = CreateSelectMenuOption::new(&o.name, &o.value);
+                let mut item = CreateSelectMenuOption::new(
+                    truncate_for_discord(&o.name, SELECT_OPTION_TEXT_MAX),
+                    &o.value,
+                );
                 if let Some(desc) = &o.description {
-                    item = item.description(desc);
+                    item = item.description(truncate_for_discord(desc, SELECT_OPTION_TEXT_MAX));
                 }
                 if o.value == opt.current_value {
                     item = item.default_selection(true);
@@ -1585,15 +1724,40 @@ impl Handler {
         Some(rows)
     }
 
+    async fn menu_options(
+        &self,
+        key: &str,
+    ) -> anyhow::Result<Vec<crate::acp::protocol::ConfigOption>> {
+        let pool = self.router.pool();
+        if !self.task_policy.enabled() {
+            return Ok(pool.get_config_options(key).await);
+        }
+        pool.try_menu_options(key).await
+    }
+
     async fn handle_config_command(
         &self,
         ctx: &Context,
         cmd: &serenity::model::application::CommandInteraction,
         category: &str,
-        label: &str,
     ) {
+        let Some(label) = config_category_label(category) else {
+            tracing::warn!(category, "unknown config category");
+            return;
+        };
         let thread_key = format!("discord:{}", cmd.channel_id.get());
-        let config_options = self.router.pool().get_config_options(&thread_key).await;
+        let config_options = match self.menu_options(&thread_key).await {
+            Ok(options) => options,
+            Err(e) => {
+                let response = CreateInteractionResponse::Message(
+                    CreateInteractionResponseMessage::new()
+                        .content(e.to_string())
+                        .ephemeral(true),
+                );
+                let _ = cmd.create_response(&ctx.http, response).await;
+                return;
+            }
+        };
 
         let response = match Self::build_config_components(&config_options, category, None) {
             Some(rows) => CreateInteractionResponse::Message(
@@ -1611,6 +1775,51 @@ impl Handler {
 
         if let Err(e) = cmd.create_response(&ctx.http, response).await {
             tracing::error!(error = %e, category, "failed to respond to slash command");
+        }
+    }
+
+    async fn handle_usage_command(
+        &self,
+        ctx: &Context,
+        cmd: &serenity::model::application::CommandInteraction,
+    ) {
+        let thread_key = format!("discord:{}", cmd.channel_id.get());
+
+        if !self.router.pool().has_active_session(&thread_key).await {
+            let response = CreateInteractionResponse::Message(
+                CreateInteractionResponseMessage::new()
+                    .content("⚠️ No active session. Start a conversation first by @mentioning the bot.")
+                    .ephemeral(true),
+            );
+            if let Err(e) = cmd.create_response(&ctx.http, response).await {
+                tracing::error!(error = %e, "failed to respond to /usage command");
+            }
+            return;
+        }
+
+        // The ACP round-trip can exceed Discord's 3-second interaction
+        // deadline — acknowledge with a deferred ephemeral response first.
+        let defer =
+            CreateInteractionResponse::Defer(CreateInteractionResponseMessage::new().ephemeral(true));
+        if let Err(e) = cmd.create_response(&ctx.http, defer).await {
+            tracing::error!(error = %e, "failed to defer /usage response");
+            return;
+        }
+
+        let followup = match self.router.pool().get_usage(&thread_key).await {
+            Ok(report) => {
+                let (content, embed) = build_usage_reply(&report);
+                CreateInteractionResponseFollowup::new()
+                    .content(content)
+                    .embed(embed)
+                    .ephemeral(true)
+            }
+            Err(e) => CreateInteractionResponseFollowup::new()
+                .content(format!("⚠️ {e}"))
+                .ephemeral(true),
+        };
+        if let Err(e) = cmd.create_followup(&ctx.http, followup).await {
+            tracing::error!(error = %e, "failed to send /usage followup");
         }
     }
 
@@ -2355,11 +2564,14 @@ impl Handler {
 
         let thread_key = format!("discord:{}", comp.channel_id.get());
 
-        let result = self
-            .router
-            .pool()
-            .set_config_option(&thread_key, &config_id, &selected_value)
-            .await;
+        let pool = self.router.pool();
+        let result = if self.task_policy.enabled() {
+            pool.select_menu_option(&thread_key, &config_id, &selected_value)
+                .await
+        } else {
+            pool.set_config_option(&thread_key, &config_id, &selected_value)
+                .await
+        };
 
         let response_msg = match result {
             Ok(updated_options) => {
@@ -2403,23 +2615,34 @@ impl Handler {
             _ => return,
         };
 
-        // Only allow known config categories.
-        if !matches!(category, "model" | "agent") {
+        let Some(label) = config_category_label(category) else {
+            tracing::warn!(category, "unknown config category in pagination");
             return;
-        }
+        };
 
         let thread_key = format!("discord:{}", comp.channel_id.get());
-        let config_options = self.router.pool().get_config_options(&thread_key).await;
+        let config_options = match self.menu_options(&thread_key).await {
+            Ok(options) => options,
+            Err(e) => {
+                let response = CreateInteractionResponse::Message(
+                    CreateInteractionResponseMessage::new()
+                        .content(e.to_string())
+                        .ephemeral(true),
+                );
+                let _ = comp.create_response(&ctx.http, response).await;
+                return;
+            }
+        };
 
         let response = match Self::build_config_components(&config_options, category, Some(page)) {
             Some(rows) => CreateInteractionResponse::UpdateMessage(
                 CreateInteractionResponseMessage::new()
-                    .content(format!("🔧 Select a {category}:"))
+                    .content(format!("🔧 Select a {label}:"))
                     .components(rows),
             ),
             None => CreateInteractionResponse::UpdateMessage(
                 CreateInteractionResponseMessage::new()
-                    .content(format!("⚠️ No {category} options available."))
+                    .content(format!("⚠️ No {label} options available."))
                     .components(vec![]),
             ),
         };
@@ -2431,6 +2654,75 @@ impl Handler {
 }
 
 // --- Discord-specific helpers ---
+
+/// Render the body lines of a usage report (everything except the plan title
+/// and billing-cycle footer). Returns the text and whether any breakdown is
+/// over its plan limit.
+fn format_usage_body(report: &UsageReport) -> (String, bool) {
+    let mut lines: Vec<String> = Vec::new();
+    let mut over_limit = false;
+
+    for b in &report.breakdowns {
+        match b.limit {
+            Some(limit) => {
+                let pct = b.percentage.unwrap_or_else(|| {
+                    if limit > 0.0 {
+                        (b.used / limit * 100.0).round() as u64
+                    } else {
+                        0
+                    }
+                });
+                if pct > 100 {
+                    over_limit = true;
+                }
+                // 10-slot progress bar, clamped at 100%.
+                let filled = (pct.min(100) as usize) / 10;
+                let bar: String = "█".repeat(filled) + &"░".repeat(10 - filled);
+                lines.push(format!(
+                    "{}: {:.2} / {:.0} `{}` {}%{}",
+                    b.display_name,
+                    b.used,
+                    limit,
+                    bar,
+                    pct,
+                    if pct > 100 { " ⚠️" } else { "" }
+                ));
+            }
+            // No per-user cap (e.g. pooled enterprise credits).
+            None => lines.push(format!("{}: {:.2} used", b.display_name, b.used)),
+        }
+        if let Some(charges) = b.overage_charges {
+            if charges > 0.0 {
+                lines.push(format!(
+                    "Overage charges: {:.2} {}",
+                    charges,
+                    b.currency.as_deref().unwrap_or("USD")
+                ));
+            }
+        }
+    }
+
+    (lines.join("\n"), over_limit)
+}
+
+/// Build the /usage reply as full-size message content plus a minimal
+/// color-strip embed. Discord renders embed descriptions at a smaller font
+/// than message content, so the report body lives in `content` (normal font)
+/// while the embed carries only the at-a-glance color signal (green within
+/// the plan limit, red when any breakdown is over) and the billing-cycle
+/// footer.
+fn build_usage_reply(report: &UsageReport) -> (String, CreateEmbed) {
+    let (body, over_limit) = format_usage_body(report);
+    let content = format!("📊 **Usage — {}**\n{}", report.plan_name, body);
+    let mut embed =
+        CreateEmbed::new().colour(if over_limit { 0xE74C3C } else { 0x2ECC71 });
+    if let Some(reset) = &report.billing_cycle_reset {
+        embed = embed.footer(CreateEmbedFooter::new(format!(
+            "Billing cycle resets {reset}"
+        )));
+    }
+    (content, embed)
+}
 
 fn discord_msg_ref(msg: &Message) -> MessageRef {
     MessageRef {
@@ -2928,16 +3220,6 @@ fn is_denied_user(
     !is_bot && !allow_all_users && !allowed_users.contains(&user_id)
 }
 
-/// Whether the shared L3 identity gate (`AdapterRouter::gate_incoming`) should run
-/// for this sender. Bots bypass L3 — mirroring [`is_denied_user`]'s `!is_bot`
-/// bypass — because bot admission is a separate concern (`allow_bot_messages` +
-/// `trusted_bot_ids`), and L3 (`allowed_users`) is a human-identity allowlist.
-/// Running L3 on bots would wrongly deny mode-admitted/trusted bots when
-/// `allow_all_users=false` (multi-agent). See PR #1270 review.
-fn l3_gate_applies(is_bot: bool) -> bool {
-    !is_bot
-}
-
 /// Returns `true` if a bot message should bypass the `allow_bot_messages` mode check.
 /// A trusted bot that @mentions this bot is treated the same as a human @mention —
 /// it can pull the bot into a thread regardless of the `allow_bot_messages` setting.
@@ -2971,6 +3253,21 @@ fn should_skip_thread_creation(in_thread: bool, is_dm: bool) -> bool {
     in_thread || is_dm
 }
 
+/// Returns `true` if the message @mentions any bot other than this one.
+///
+/// Note: with Discord reply-ping enabled, the replied-to bot appears in
+/// `msg.mentions`, so replying to another bot counts as mentioning it —
+/// consistent with explicit routing to that bot.
+///
+/// Accepts `(is_bot, user_id)` pairs so the logic can be unit-tested without
+/// constructing `serenity::model::user::User` values (same test boundary as
+/// `turn_limit_warning_present`).
+fn mentions_other_bot(mentions: impl IntoIterator<Item = (bool, u64)>, bot_id: u64) -> bool {
+    mentions
+        .into_iter()
+        .any(|(is_bot, id)| is_bot && id != bot_id)
+}
+
 /// Pure decision function: should this message be processed or ignored?
 /// Returns `true` if the message should be processed (bot responds).
 /// Extracted from the EventHandler::message gating logic for testability.
@@ -2981,6 +3278,7 @@ fn should_process_user_message(
     in_thread: bool,
     involved: bool,
     other_bot_present: bool,
+    mentions_other_bot: bool,
 ) -> bool {
     if is_mentioned {
         return true;
@@ -2992,7 +3290,7 @@ fn should_process_user_message(
             if !in_thread || !involved {
                 return false;
             }
-            !other_bot_present
+            !other_bot_present && !mentions_other_bot
         }
     }
 }
@@ -3095,7 +3393,174 @@ fn truncate_to_utf16_budget(body: &str, prefix: &str, suffix: &str, limit: usize
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acp::protocol::ConfigOptionValue;
     use crate::bot_turns::{TurnResult, HARD_BOT_TURN_LIMIT, BOT_TURN_LIMIT_WARNING_PREFIX};
+
+    // --- truncate_for_discord (select menu option 100-char cap) ---
+
+    #[test]
+    fn truncate_for_discord_short_string_unchanged() {
+        assert_eq!(truncate_for_discord("auto", 100), "auto");
+    }
+
+    #[test]
+    fn truncate_for_discord_exactly_at_limit_unchanged() {
+        let s = "x".repeat(100);
+        assert_eq!(truncate_for_discord(&s, 100), s);
+    }
+
+    #[test]
+    fn truncate_for_discord_over_limit_truncated_with_ellipsis() {
+        // Real-world case: the claude-fable-5 model description (~140 chars)
+        // broke the /models slash command with Invalid Form Body.
+        let desc = "[Internal] DEVELOPMENT USE CASES ONLY, NOT FOR CUSTOMER DATA, ITAR OR PII. \
+                    Experimental preview of Claude Fable 5 model with 1M context window";
+        let out = truncate_for_discord(desc, 100);
+        assert_eq!(out.chars().count(), 100);
+        assert!(out.ends_with('…'));
+    }
+
+    #[test]
+    fn truncate_for_discord_counts_chars_not_bytes() {
+        // 120 CJK chars = 360 bytes; must not panic on byte boundaries and
+        // must come back at exactly 100 chars.
+        let s = "測".repeat(120);
+        let out = truncate_for_discord(&s, 100);
+        assert_eq!(out.chars().count(), 100);
+        assert!(out.ends_with('…'));
+    }
+
+    #[test]
+    fn builds_reasoning_effort_select_from_thought_level() {
+        let options = vec![ConfigOption {
+            id: "reasoning_effort".into(),
+            name: "Reasoning effort".into(),
+            description: None,
+            category: Some("thought_level".into()),
+            option_type: "select".into(),
+            current_value: "medium".into(),
+            options: vec![ConfigOptionValue {
+                value: "medium".into(),
+                name: "Medium".into(),
+                description: None,
+            }],
+        }];
+
+        let rows = Handler::build_config_components(&options, "thought_level", None).unwrap();
+        assert_eq!(rows.len(), 1);
+
+        let CreateActionRow::SelectMenu(menu) = &rows[0] else {
+            panic!("expected a select menu");
+        };
+        let menu = serde_json::to_value(menu).unwrap();
+        assert_eq!(menu["custom_id"], "acp_config_reasoning_effort");
+        assert_eq!(menu["placeholder"], "Current: Medium");
+        assert_eq!(menu["options"][0]["default"], true);
+    }
+
+    #[test]
+    fn config_category_labels_cover_supported_categories() {
+        assert_eq!(config_category_label("model"), Some("model"));
+        assert_eq!(config_category_label("agent"), Some("agent"));
+        assert_eq!(
+            config_category_label("thought_level"),
+            Some("reasoning effort")
+        );
+        assert_eq!(config_category_label("unknown"), None);
+    }
+
+    // --- format_usage_report tests (/usage slash command) ---
+
+    fn usage_breakdown() -> crate::acp::protocol::UsageBreakdown {
+        crate::acp::protocol::UsageBreakdown {
+            display_name: "Credits".into(),
+            used: 12781.64,
+            limit: Some(10000.0),
+            percentage: Some(127),
+            overage_charges: Some(111.27),
+            currency: Some("USD".into()),
+        }
+    }
+
+    #[test]
+    fn format_usage_over_limit() {
+        let report = UsageReport {
+            plan_name: "KIRO POWER".into(),
+            billing_cycle_reset: Some("2026-08-01".into()),
+            breakdowns: vec![usage_breakdown()],
+        };
+        let (body, over_limit) = format_usage_body(&report);
+        assert!(over_limit);
+        assert!(body.contains("12781.64 / 10000"));
+        assert!(body.contains("127%"));
+        assert!(body.contains("⚠️"));
+        assert!(body.contains("Overage charges: 111.27 USD"));
+    }
+
+    /// The report body must ride in the message content (normal font size),
+    /// not the embed description (rendered smaller by Discord clients). The
+    /// embed only carries the color strip + billing-cycle footer.
+    #[test]
+    fn usage_reply_body_in_content_not_embed() {
+        let report = UsageReport {
+            plan_name: "KIRO POWER".into(),
+            billing_cycle_reset: Some("2026-08-01".into()),
+            breakdowns: vec![usage_breakdown()],
+        };
+        let (content, embed) = build_usage_reply(&report);
+        assert!(content.starts_with("📊 **Usage — KIRO POWER**"));
+        assert!(content.contains("12781.64 / 10000"));
+        assert!(content.contains("Overage charges: 111.27 USD"));
+        let json = serde_json::to_value(&embed).expect("embed serializes");
+        assert!(json.get("description").is_none(), "body must not be in embed");
+        assert!(json.get("title").is_none(), "title must not be in embed");
+        assert_eq!(json["color"], 0xE74C3C, "over limit → red strip");
+        assert_eq!(json["footer"]["text"], "Billing cycle resets 2026-08-01");
+    }
+
+    #[test]
+    fn format_usage_no_limit_shows_consumption_only() {
+        let report = UsageReport {
+            plan_name: "ENTERPRISE".into(),
+            billing_cycle_reset: None,
+            breakdowns: vec![crate::acp::protocol::UsageBreakdown {
+                display_name: "Credits".into(),
+                used: 320.0,
+                limit: None,
+                percentage: None,
+                overage_charges: None,
+                currency: None,
+            }],
+        };
+        let (body, over_limit) = format_usage_body(&report);
+        assert!(!over_limit);
+        assert!(body.contains("Credits: 320.00 used"));
+        assert!(!body.contains('/'));
+        assert!(!body.contains("Overage"));
+    }
+
+    #[test]
+    fn format_usage_under_limit_no_warning() {
+        let report = UsageReport {
+            plan_name: "FREE".into(),
+            billing_cycle_reset: None,
+            breakdowns: vec![crate::acp::protocol::UsageBreakdown {
+                display_name: "Credits".into(),
+                used: 50.0,
+                limit: Some(100.0),
+                percentage: Some(50),
+                overage_charges: Some(0.0),
+                currency: Some("USD".into()),
+            }],
+        };
+        let (body, over_limit) = format_usage_body(&report);
+        assert!(!over_limit);
+        assert!(body.contains("50%"));
+        assert!(!body.contains("⚠️"));
+        assert!(!body.contains("Overage"));
+        // 50% → 5 of 10 bar slots filled.
+        assert!(body.contains("█████░░░░░"));
+    }
 
     // --- truncate_to_utf16_budget tests (#1185 /auth output relay) ---
 
@@ -3515,6 +3980,7 @@ mod tests {
             true,  // in_thread
             true,  // involved
             false, // other_bot_present
+            false, // mentions_other_bot
         ));
     }
 
@@ -3530,6 +3996,7 @@ mod tests {
             true,  // in_thread
             true,  // involved
             true,  // other_bot_present ← another bot posted
+            false, // mentions_other_bot
         ));
     }
 
@@ -3544,6 +4011,7 @@ mod tests {
             true, // in_thread
             true, // involved
             true, // other_bot_present
+            false, // mentions_other_bot
         ));
     }
 
@@ -3558,6 +4026,7 @@ mod tests {
             false, // in_thread (main channel)
             false, // involved
             false, // other_bot_present
+            false, // mentions_other_bot
         ));
     }
 
@@ -3572,6 +4041,7 @@ mod tests {
             true,  // in_thread
             false, // involved ← bot hasn't posted here
             false, // other_bot_present
+            false, // mentions_other_bot
         ));
     }
 
@@ -3586,6 +4056,7 @@ mod tests {
             true,  // in_thread
             true,  // involved
             true,  // other_bot_present ← ignored in involved mode
+            false, // mentions_other_bot
         ));
     }
 
@@ -3600,6 +4071,82 @@ mod tests {
             true,  // in_thread
             true,  // involved
             false, // other_bot_present
+            false, // mentions_other_bot
+        ));
+    }
+
+    // --- mentions_other_bot / transition-turn tests (#1653) ---
+    // The bug: in multibot-mentions mode, the first @mention of a second bot
+    // into a 1:1 thread woke both bots, because the thread only flips to
+    // multibot after the second bot posts.
+
+    #[test]
+    fn mentions_other_bot_detects_other_bot() {
+        assert!(mentions_other_bot([(true, 222)], 111));
+    }
+
+    #[test]
+    fn mentions_other_bot_ignores_self_mention() {
+        assert!(!mentions_other_bot([(true, 111)], 111));
+    }
+
+    #[test]
+    fn mentions_other_bot_ignores_human_mention() {
+        assert!(!mentions_other_bot([(false, 222)], 111));
+    }
+
+    #[test]
+    fn mentions_other_bot_detects_other_bot_alongside_self() {
+        assert!(mentions_other_bot([(true, 111), (true, 222)], 111));
+    }
+
+    #[test]
+    fn mentions_other_bot_empty_mentions() {
+        assert!(!mentions_other_bot([], 111));
+    }
+
+    /// GIVEN: multibot-mentions mode, single-bot thread, bot is involved,
+    ///        human @mentions another bot (transition turn, #1653)
+    /// WHEN:  this bot is not @mentioned
+    /// THEN:  bot does NOT respond (explicit routing to the other bot)
+    #[test]
+    fn multibot_mentions_transition_turn_other_bot_mentioned() {
+        assert!(!should_process_user_message(
+            AllowUsers::MultibotMentions,
+            false, // is_mentioned
+            true,  // in_thread
+            true,  // involved
+            false, // other_bot_present (other bot has not posted yet)
+            true,  // mentions_other_bot
+        ));
+    }
+
+    /// GIVEN: multibot-mentions mode, human @mentions both bots
+    /// THEN:  bot responds (explicit @mention always works)
+    #[test]
+    fn multibot_mentions_both_bots_mentioned() {
+        assert!(should_process_user_message(
+            AllowUsers::MultibotMentions,
+            true,  // is_mentioned
+            true,  // in_thread
+            true,  // involved
+            false, // other_bot_present
+            true,  // mentions_other_bot
+        ));
+    }
+
+    /// GIVEN: Involved mode, bot involved in thread, another bot @mentioned
+    /// THEN:  bot still responds — transition suppression must not leak
+    ///        into Involved gating (#1653)
+    #[test]
+    fn involved_mode_ignores_other_bot_mention() {
+        assert!(should_process_user_message(
+            AllowUsers::Involved,
+            false, // is_mentioned
+            true,  // in_thread
+            true,  // involved
+            false, // other_bot_present
+            true,  // mentions_other_bot
         ));
     }
 
@@ -4127,6 +4674,7 @@ mod tests {
             false, // in_thread (DMs are not threads)
             false, // involved
             false, // other_bot_present
+            false, // mentions_other_bot
         ));
     }
 

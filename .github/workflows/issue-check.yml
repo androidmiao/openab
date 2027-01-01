@@ -4,6 +4,9 @@ on:
   issues:
     types: [opened, edited, labeled]
 
+permissions:
+  contents: read
+
 concurrency:
   group: issue-check-${{ github.event.issue.number }}
   cancel-in-progress: true
@@ -14,12 +17,15 @@ jobs:
     permissions:
       issues: write
     steps:
-      - uses: actions/github-script@v7
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
             const issue = context.payload.issue;
             const body = issue.body || '';
             const labels = issue.labels.map(l => l.name);
+            // node-security issues are generated and kept current by node-security-check.yml.
+            // Its GITHUB_TOKEN writes do not trigger this workflow; this covers human edits and relabels.
+            if (labels.includes('node-security')) return;
             const marker = '<!-- openab-issue-check -->';
 
             const rules = {

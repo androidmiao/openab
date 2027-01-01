@@ -75,7 +75,10 @@ pub struct AgentOverride {
 impl OABFleetManifest {
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.api_version != "oab.dev/v2" {
-            anyhow::bail!("unsupported apiVersion: {} (expected oab.dev/v2)", self.api_version);
+            anyhow::bail!(
+                "unsupported apiVersion: {} (expected oab.dev/v2)",
+                self.api_version
+            );
         }
         if self.kind != "OABFleet" {
             anyhow::bail!("unsupported kind: {}", self.kind);
@@ -99,42 +102,58 @@ impl OABFleetManifest {
 
     /// Expand fleet into individual OABService manifests
     pub fn expand(&self) -> Vec<OABServiceManifest> {
-        self.spec.agents.iter().map(|agent| {
-            let resources = agent.resources.clone()
-                .or(self.spec.template.resources.clone())
-                .unwrap_or(Resources { cpu: "256".into(), memory: "512".into() });
-            let base_secrets = agent.secrets.clone()
-                .unwrap_or_else(|| self.spec.template.secrets.clone());
-            // Interpolate ${name} in secret values
-            let secrets = base_secrets.into_iter().map(|(k, v)| {
-                (k, v.replace("${name}", &agent.name))
-            }).collect();
+        self.spec
+            .agents
+            .iter()
+            .map(|agent| {
+                let resources = agent
+                    .resources
+                    .clone()
+                    .or(self.spec.template.resources.clone())
+                    .unwrap_or(Resources {
+                        cpu: "256".into(),
+                        memory: "512".into(),
+                    });
+                let base_secrets = agent
+                    .secrets
+                    .clone()
+                    .unwrap_or_else(|| self.spec.template.secrets.clone());
+                // Interpolate ${name} in secret values
+                let secrets = base_secrets
+                    .into_iter()
+                    .map(|(k, v)| (k, v.replace("${name}", &agent.name)))
+                    .collect();
 
-            OABServiceManifest {
-                api_version: self.api_version.clone(),
-                kind: "OABService".to_string(),
-                metadata: Metadata {
-                    name: agent.name.clone(),
-                    namespace: self.metadata.namespace.clone(),
-                    generation: 0,
-                },
-                spec: Spec {
-                    image: agent.image.clone()
-                        .unwrap_or_else(|| self.spec.template.image.clone()),
-                    resources,
-                    config_from: agent.config_from.replace("${name}", &agent.name),
-                    bootstrap_from: agent.bootstrap_from.clone()
-                        .or(self.spec.template.bootstrap_from.clone())
-                        .map(|s| s.replace("${name}", &agent.name)),
-                    secrets,
-                    runtime: self.spec.template.runtime.clone(),
-                    ingress: agent
-                        .ingress
-                        .clone()
-                        .or_else(|| self.spec.template.ingress.clone()),
-                },
-            }
-        }).collect()
+                OABServiceManifest {
+                    api_version: self.api_version.clone(),
+                    kind: "OABService".to_string(),
+                    metadata: Metadata {
+                        name: agent.name.clone(),
+                        namespace: self.metadata.namespace.clone(),
+                        generation: 0,
+                    },
+                    spec: Spec {
+                        image: agent
+                            .image
+                            .clone()
+                            .unwrap_or_else(|| self.spec.template.image.clone()),
+                        resources,
+                        config_from: agent.config_from.replace("${name}", &agent.name),
+                        bootstrap_from: agent
+                            .bootstrap_from
+                            .clone()
+                            .or(self.spec.template.bootstrap_from.clone())
+                            .map(|s| s.replace("${name}", &agent.name)),
+                        secrets,
+                        runtime: self.spec.template.runtime.clone(),
+                        ingress: agent
+                            .ingress
+                            .clone()
+                            .or_else(|| self.spec.template.ingress.clone()),
+                    },
+                }
+            })
+            .collect()
     }
 }
 
@@ -247,6 +266,14 @@ pub enum Runtime {
 pub struct EcsRuntime {
     #[serde(default = "default_capacity_provider")]
     pub capacity_provider: String,
+    /// CPU architecture for the ECS task. Defaults to `X86_64`.
+    /// Valid values: `X86_64`, `ARM64`.
+    #[serde(default = "default_architecture")]
+    pub architecture: String,
+    /// Optional task role ARN. When set, overrides the bootstrap-provided
+    /// shared task role. Use for per-service IAM isolation.
+    #[serde(default)]
+    pub task_role_arn: Option<String>,
     pub networking: EcsNetworking,
 }
 
@@ -274,13 +301,20 @@ fn default_capacity_provider() -> String {
     "FARGATE".to_string()
 }
 
+fn default_architecture() -> String {
+    "X86_64".to_string()
+}
+
 /// Valid ECS Fargate CPU/memory combinations
 const VALID_ECS_CPU: &[&str] = &["256", "512", "1024", "2048", "4096"];
 
 impl OABServiceManifest {
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.api_version != "oab.dev/v2" {
-            anyhow::bail!("unsupported apiVersion: {} (expected oab.dev/v2)", self.api_version);
+            anyhow::bail!(
+                "unsupported apiVersion: {} (expected oab.dev/v2)",
+                self.api_version
+            );
         }
         if self.kind != "OABService" {
             anyhow::bail!("unsupported kind: {}", self.kind);
@@ -302,6 +336,14 @@ impl OABServiceManifest {
                 let valid_cp = ["FARGATE", "FARGATE_SPOT"];
                 if !valid_cp.contains(&ecs.capacity_provider.as_str()) {
                     anyhow::bail!("runtime.capacityProvider must be FARGATE or FARGATE_SPOT");
+                }
+                let valid_arch = ["X86_64", "ARM64"];
+                if !valid_arch.contains(&ecs.architecture.as_str()) {
+                    anyhow::bail!(
+                        "runtime.architecture must be one of {:?} (got '{}')",
+                        valid_arch,
+                        ecs.architecture
+                    );
                 }
                 if ecs.networking.subnets.is_empty() {
                     anyhow::bail!("runtime.networking.subnets must not be empty");
@@ -451,6 +493,146 @@ spec:
     }
 
     #[test]
+    fn accepts_arm64_architecture() {
+        let yaml = r#"
+apiVersion: oab.dev/v2
+kind: OABService
+metadata:
+  name: mybot
+  namespace: prod
+spec:
+  image: img:tag
+  resources:
+    cpu: "256"
+    memory: "512"
+  configFrom: s3://bucket/config.toml
+  runtime:
+    type: ecs
+    architecture: ARM64
+    capacityProvider: FARGATE_SPOT
+    networking:
+      subnets: ["subnet-a"]
+      securityGroups: ["sg-1"]
+"#;
+        let m = parse(yaml);
+        m.validate().expect("ARM64 should be valid");
+    }
+
+    #[test]
+    fn accepts_x86_64_architecture() {
+        let yaml = r#"
+apiVersion: oab.dev/v2
+kind: OABService
+metadata:
+  name: mybot
+  namespace: prod
+spec:
+  image: img:tag
+  resources:
+    cpu: "256"
+    memory: "512"
+  configFrom: s3://bucket/config.toml
+  runtime:
+    type: ecs
+    architecture: X86_64
+    capacityProvider: FARGATE_SPOT
+    networking:
+      subnets: ["subnet-a"]
+      securityGroups: ["sg-1"]
+"#;
+        let m = parse(yaml);
+        m.validate().expect("X86_64 should be valid");
+    }
+
+    #[test]
+    fn defaults_to_x86_64_when_architecture_omitted() {
+        let yaml = r#"
+apiVersion: oab.dev/v2
+kind: OABService
+metadata:
+  name: mybot
+  namespace: prod
+spec:
+  image: img:tag
+  resources:
+    cpu: "256"
+    memory: "512"
+  configFrom: s3://bucket/config.toml
+  runtime:
+    type: ecs
+    capacityProvider: FARGATE_SPOT
+    networking:
+      subnets: ["subnet-a"]
+      securityGroups: ["sg-1"]
+"#;
+        let m = parse(yaml);
+        m.validate()
+            .expect("should be valid with default architecture");
+        match &m.spec.runtime {
+            Runtime::Ecs(ecs) => assert_eq!(ecs.architecture, "X86_64"),
+            _ => panic!("expected ECS runtime"),
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_architecture() {
+        let yaml = r#"
+apiVersion: oab.dev/v2
+kind: OABService
+metadata:
+  name: mybot
+  namespace: prod
+spec:
+  image: img:tag
+  resources:
+    cpu: "256"
+    memory: "512"
+  configFrom: s3://bucket/config.toml
+  runtime:
+    type: ecs
+    architecture: MIPS
+    capacityProvider: FARGATE_SPOT
+    networking:
+      subnets: ["subnet-a"]
+      securityGroups: ["sg-1"]
+"#;
+        let m = parse(yaml);
+        let err = m.validate().unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("runtime.architecture must be one of"));
+    }
+
+    #[test]
+    fn rejects_lowercase_architecture() {
+        let yaml = r#"
+apiVersion: oab.dev/v2
+kind: OABService
+metadata:
+  name: mybot
+  namespace: prod
+spec:
+  image: img:tag
+  resources:
+    cpu: "256"
+    memory: "512"
+  configFrom: s3://bucket/config.toml
+  runtime:
+    type: ecs
+    architecture: arm64
+    capacityProvider: FARGATE_SPOT
+    networking:
+      subnets: ["subnet-a"]
+      securityGroups: ["sg-1"]
+"#;
+        let m = parse(yaml);
+        let err = m.validate().unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("runtime.architecture must be one of"));
+    }
+
+    #[test]
     fn fleet_passes_ingress_from_template_and_override_wins() {
         let yaml = r#"
 apiVersion: oab.dev/v2
@@ -484,7 +666,11 @@ spec:
         assert_eq!(expanded.len(), 2);
 
         let from_template = &expanded[0];
-        let ing = from_template.spec.ingress.as_ref().expect("template ingress");
+        let ing = from_template
+            .spec
+            .ingress
+            .as_ref()
+            .expect("template ingress");
         assert_eq!(ing.paths, vec!["/webhook/telegram"]);
         assert_eq!(ing.cloud_map_namespace, "oab");
 

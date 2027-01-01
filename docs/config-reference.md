@@ -79,6 +79,7 @@ Discord adapter. Requires a Discord bot token.
 | `allowed_users` | string[] | `[]` | User IDs to allow. Only checked when `allow_all_users` resolves to false. |
 | `allow_bot_messages` | string | `"off"` | `"off"` — ignore all bot messages. `"mentions"` — only process bot messages that @mention this bot. `"all"` — process all bot messages (capped by `max_bot_turns`). |
 | `trusted_bot_ids` | string[] | `[]` | When non-empty, only these bot IDs pass the bot gate. Empty = any bot (mode permitting). **Admission override:** a trusted bot that @mentions this bot bypasses `allow_bot_messages` mode entirely (treated as human @mention, can pull bot into threads). |
+| `task_grants` | table[] | `[]` | Exact Discord bot grants for [task-scoped directives](control-directives.md#task-scoped-directives-discord). Empty disables recognition. |
 | `allow_user_messages` | string | `"multibot-mentions"` | `"multibot-mentions"` — like `"involved"`, but require @mention once another bot has posted in the thread (recommended for multi-bot deployments). `"involved"` — reply in threads bot has participated in without @mention; channel messages require @mention; DMs always process. `"mentions"` — always require @mention. |
 | `allow_dm` | bool | `false` | `true` = respond to Discord DMs; `false` = ignore DMs. `allowed_users` still applies in DMs. Each DM user consumes one session slot. |
 | `max_bot_turns` | u32 | `100` | Max consecutive bot turns per thread before throttling (soft limit). Human message resets the counter. A compiled-in hard cap of 1000 consecutive bot messages is always enforced. |
@@ -113,12 +114,12 @@ Slack adapter using Socket Mode. Requires both a Bot User OAuth Token and an App
 
 ## `[gateway]`
 
-Custom Gateway adapter for platforms like Telegram, LINE, Feishu/Lark, and Google Chat. Connects to the gateway via WebSocket.
+Custom Gateway adapter for platforms like Telegram and LINE. Connects to the gateway via WebSocket.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `url` | string | *required* | WebSocket URL of the gateway (e.g. `ws://openab-gateway:8080/ws`). |
-| `platform` | string | `"telegram"` | Platform name for session key namespacing (e.g. `"telegram"`, `"line"`, `"feishu"`, `"googlechat"`). |
+| `platform` | string | `"telegram"` | Platform name for session key namespacing (e.g. `"telegram"`, `"line"`). |
 | `token` | string | — | Shared token for WebSocket authentication (optional but recommended). |
 | `bot_username` | string | — | Bot username for @mention gating in groups. |
 | `allow_all_channels` | bool \| omit | auto-detect | `true` = all channels; `false` = only `allowed_channels`. Omitted = inferred from list (non-empty → false, empty → true). |
@@ -132,6 +133,69 @@ Custom Gateway adapter for platforms like Telegram, LINE, Feishu/Lark, and Googl
 | `message_processing_mode` | string | `"per-message"` | Same as Discord. See [Message Dispatch Modes](message-dispatch-modes.md). |
 | `max_buffered_messages` | u32 | `10` | Same as Discord. |
 | `max_batch_tokens` | u32 | `24000` | Same as Discord. |
+
+---
+
+## `[line]`
+
+First-class LINE section — credentials, connection, and L3 identity trust (config-first parity, #1376). Replaces the uniform `GATEWAY_ALLOW_ALL_USERS` / `GATEWAY_ALLOWED_USERS` env vars for LINE trust — relying on those for LINE is deprecated and warns at startup.
+
+
+Each field resolves: config value → `LINE_*` env var → default (deny-all).
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `channel_secret` | string | — | Channel secret for webhook HMAC-SHA256 validation (L1). Env fallback: `LINE_CHANNEL_SECRET`. |
+| `channel_access_token` | string | — | Channel access token for the Reply/Push Message API and media downloads. Env fallback: `LINE_CHANNEL_ACCESS_TOKEN`. |
+| `webhook_path` | string | `/webhook/line` | Webhook mount path. Env fallback: `LINE_WEBHOOK_PATH`. |
+| `allow_all_users` | bool \| omit | `false` (deny-all) | `true` = any user may interact (bypasses `allowed_users` entirely); `false`/omitted = only `allowed_users`. Env fallback: `LINE_ALLOW_ALL_USERS`. |
+| `allowed_users` | string[] | `[]` | LINE user IDs (`U…`, 33 chars) allowed to interact. Only checked when `allow_all_users` resolves to false. Env fallback: `LINE_ALLOWED_USERS` (comma-separated). |
+
+```toml
+[line]
+allowed_users = ["U1234567890abcdef0123456789abcdef"]
+# allow_all_users = true   # explicit opt-in only — any user can drive the agent
+```
+
+---
+
+## `[lineworks]`
+
+First-class LINE WORKS section — bot credentials and service-account auth (config-first parity, #1375). Each field resolves: config → `LINEWORKS_*` env → default. The adapter is enabled only when `bot_id`, `bot_secret`, `client_id`, `client_secret`, `service_account`, and a private key (inline or file) all resolve to non-empty values; an incomplete section disables the adapter, matching env-only semantics.
+
+LINE WORKS is webhook-only: register the callback URL (`https://<host><webhook_path>`) in the Developer Console — a CA-signed HTTPS certificate is required (no self-signed). Outbound messages authenticate via the OAuth 2.0 service-account JWT flow (RS256 key from the Console).
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `bot_id` | string | — | Bot ID, cross-checked against the `X-WORKS-BotId` callback header. Env: `LINEWORKS_BOT_ID`. |
+| `bot_secret` | string | — | Bot Secret for webhook HMAC-SHA256 signature verification (L1). Env: `LINEWORKS_BOT_SECRET`. |
+| `client_id` | string | — | App Client ID (JWT `iss`). Env: `LINEWORKS_CLIENT_ID`. |
+| `client_secret` | string | — | App Client Secret. Env: `LINEWORKS_CLIENT_SECRET`. |
+| `service_account` | string | — | Service account email (JWT `sub`). Env: `LINEWORKS_SERVICE_ACCOUNT`. |
+| `private_key` | string | — | RS256 private key PEM (inline; takes precedence over `private_key_file`). Env: `LINEWORKS_PRIVATE_KEY`. |
+| `private_key_file` | string | — | Path to the RS256 private key PEM. Env: `LINEWORKS_PRIVATE_KEY_FILE`. |
+| `webhook_path` | string | `/webhook/lineworks` | Webhook mount path. Env: `LINEWORKS_WEBHOOK_PATH`. |
+| `require_mention` | bool | `true` | Channel (group) messages must @-mention the bot; 1:1 always passes. Set `false` for ambient listening. Env: `LINEWORKS_REQUIRE_MENTION`. |
+| `bot_name` | string | — | Bot display name for mention matching (plain-text match; the callback has no structured mention data). When unset, fetched from `GET /bots/{botId}` and cached. Env: `LINEWORKS_BOT_NAME`. |
+| `rich_messages` | bool | `true` | Render markdown replies as flexible-template (flex) messages — headings, lists, inline bold/code, and shaded code blocks. Falls back to plain text when the reply has no markdown, exceeds flex size limits, or the API rejects the payload. Env: `LINEWORKS_RICH_MESSAGES`. |
+| `ack_message` | string | — (disabled) | Short receipt message sent once a user message passes the mention/trust gates (e.g. `"🤔 處理中…"`). LINE WORKS has no reaction or typing-indicator API, so this is the only "working on it" signal. The webhook callback is acknowledged first; the ack send is then awaited inside the bounded post-ack worker — before attachment download and agent dispatch — so bursts cannot fan out unbounded outbound sends. Env: `LINEWORKS_ACK_MESSAGE`. |
+| `allow_all_users` | bool \| omit | `false` (deny-all) | L3 identity trust: `true` = allow all senders. Overrides the uniform `GATEWAY_ALLOW_ALL_USERS` seed for this platform. Env: `LINEWORKS_ALLOW_ALL_USERS`. |
+| `allowed_users` | string[] | `[]` | LINE WORKS userIds (UUIDs, as carried in callback events — a denied sender's request-access echo shows their ID). Only checked when `allow_all_users` is `false`. Env: `LINEWORKS_ALLOWED_USERS` (comma-separated). |
+
+Platform limits: no message edit/delete (no streaming), no reactions, no threads, plain-text messages up to 10,000 chars (longer replies are split). Inbound attachments are downloaded and processed: images feed the LLM (vision), audio is stored for STT, text files pass an extension whitelist; binaries/video/location/sticker are rejected or ignored with a reason the agent can see.
+
+```toml
+[lineworks]
+bot_id           = "${LINEWORKS_BOT_ID}"
+bot_secret       = "${LINEWORKS_BOT_SECRET}"
+client_id        = "${LINEWORKS_CLIENT_ID}"
+client_secret    = "${LINEWORKS_CLIENT_SECRET}"
+service_account  = "bot@example.serviceaccount"
+private_key_file = "/etc/openab/lineworks_private_key.pem"
+```
+
+---
+
 
 ---
 
@@ -152,8 +216,40 @@ The AI agent subprocess that OpenAB spawns to handle messages via ACP.
 | `working_dir` | string | `$HOME` | Working directory for the agent process. Optional — defaults to container's `$HOME`. |
 | `env` | map | `{}` | Extra environment variables (e.g. `{ OPENAI_API_KEY = "${OPENAI_API_KEY}" }`). |
 | `inherit_env` | string[] | `[]` | Env var names to inherit from the OAB process (e.g. vars injected via K8s `envFrom`). Keys in `env` take precedence. |
+| `session_new_meta` | table | none | Optional `_meta` object sent verbatim in every `session/new` request. For Kiro workflows: `{ kiro = { settings = { workflows = { enabled = true } } } }`. Enabling workflows also turns on the step-session frame filter and the late-output relay (see [kiro-v3.md](kiro-v3.md)). Must be a table. |
 
 > **Default inherited vars:** After `env_clear()`, the agent always receives `HOME`, `PATH`, and `USER` (on Windows: `USERPROFILE`, `USERNAME`, `PATH`, `SystemRoot`, `SystemDrive`). Use `inherit_env` to pass additional vars beyond this baseline.
+
+### `OPENAB_THREAD_KEY`
+
+openab sets `OPENAB_THREAD_KEY` in every agent process it spawns. The value is the pool key of the one conversation that process serves. openab always sets it: a `OPENAB_THREAD_KEY` entry in `env` or `inherit_env` is overridden.
+
+Tools the agent launches, such as a per-chat memory MCP server, can use it to scope their data to the conversation without trusting an id supplied by the model.
+
+**Guarantee.** The value is the conversation's pool key, and the value for a given pool key is stable across agent restarts and openab upgrades. Consumers may persist it, for example as the scope id of stored data. openab will not change the form of the value, for example by hashing or encoding it, because consumers that store it (or a hash of it) would lose their data. New sources, with new formats, are not a breaking change.
+
+Isolation between conversations depends on pool keys being unique. A fix that changes how keys are formed, to resolve a collision between conversations or a security issue, is not covered by this guarantee and may give an existing conversation a new value. Such changes are called out in the release notes.
+
+Treat the value as opaque: compare it for equality, but don't parse it. The exact format is not part of the guarantee. For reference, it is currently:
+
+| Source | Key |
+|---|---|
+| Discord | `discord:<channel_id>` (a Discord thread is a channel) |
+| Telegram | `telegram:<chat_id>:<thread_id>` in a thread/topic, or `telegram:<chat_id>` when not in a thread |
+| Slack | `slack:<channel_id>:<thread_ts>` in a thread, or `slack:<channel_id>` when not in a thread |
+| Other chat platforms (LINE, …) | `<platform>:<thread_id>`, or `<platform>:<channel_id>` when the message is not in a thread |
+| Ambient sessions | `ambient:<platform>:<channel_id>` |
+| ACP clients | `acp:acp_<uuid>` (the ACP channel id: `acp_` plus the session's uuid) |
+
+> **Upgrade note (Slack):** Legacy pre-fix Slack thread keys (`slack:<thread_ts>`) omitted `channel_id`, so a one-time, one-way upgrade cleanup drops legacy `slack:<thread_ts>` persisted entries (affected threads start one fresh session; post-upgrade threads and non-thread `slack:<channel_id>` sessions are preserved).
+
+> **Upgrade note (Telegram):** Pre-upgrade persisted Telegram DM keys (`telegram:<user_id>`) are syntactically indistinguishable from legacy pre-fix Telegram thread keys (`telegram:<message_thread_id>`), so the one-time upgrade cleanup resets pre-upgrade Telegram DM session continuity once alongside legacy thread keys (affected chats start one fresh session; post-upgrade DM sessions are preserved).
+
+**One process, one conversation.** The pool keeps exactly one agent process per key, and a process never serves a second key over its lifetime. That is what makes a value fixed at spawn time correct.
+
+**Trust model.** Every child process of the agent can read the environment, and so can the model. Use `OPENAB_THREAD_KEY` only to decide *which* conversation's data to use, never as proof of authorization. A tool should take its scope from this variable alone and ignore any conversation or thread id the model passes as an argument. Otherwise the model can still choose the scope, and the spoofing has only moved down one layer.
+
+**ACP keys are session-bearing.** For ACP conversations the value embeds the session's uuid, and that is enough to resume the session. openab hashes it in every log line for this reason. A tool must not log the raw value, forward it, or store it in plaintext. To persist a scope, store a hash of the value instead, for example its SHA-256. Since openab will not change the form of the value, the hash is just as stable. Doing this for every source keeps a tool from having to tell ACP keys apart.
 
 ### Authentication
 
@@ -188,6 +284,12 @@ command = "codex-acp"
 working_dir = "/home/node"
 env = { OPENAI_API_KEY = "${OPENAI_API_KEY}" }
 
+# Recommended for containerized OpenAB deployments: the outer container is the
+# security boundary; Codex's inner sandbox needs user namespaces containers
+# typically don't grant. See docs/codex.md §ACP Modes and Migration.
+[pool]
+default_config_options = { mode = "agent-full-access" }
+
 # Gemini CLI
 [agent]
 command = "gemini"
@@ -207,6 +309,12 @@ command = "opencode"
 args = ["acp"]
 working_dir = "/home/node"
 
+# Kimi Code CLI
+[agent]
+command = "kimi"
+args = ["acp"]
+working_dir = "/home/node"
+
 # Pi Agent
 [agent]
 command = "pi-acp"
@@ -216,11 +324,6 @@ working_dir = "/home/node"
 [agent]
 command = "cursor-agent"
 args = ["acp", "--model", "auto", "--workspace", "/home/agent"]
-working_dir = "/home/agent"
-
-# Hermes Agent
-[agent]
-command = "hermes-acp"
 working_dir = "/home/agent"
 ```
 
@@ -234,6 +337,20 @@ Session pool settings for managing concurrent agent sessions.
 |-----|------|---------|-------------|
 | `max_sessions` | usize | `10` | Maximum number of concurrent agent sessions. When full, the oldest idle session is suspended (recoverable); if all sessions are busy, new requests are rejected. |
 | `session_ttl_hours` | u64 | `4` | Session time-to-live in hours. Idle sessions are reclaimed after this period. The example config uses `24`. |
+| `hung_grace_secs` | u64 | `120` | Grace period after `prompt_hard_timeout_secs` before a session stuck with its connection mutex held (in-flight prompt) is force-evicted from the pool. Eviction threshold: `prompt_hard_timeout_secs + hung_grace_secs`. |
+| `default_config_options` | map | `{}` | Config options to set automatically after session creation. Keys are config option IDs (e.g. `mode`, `model`), values are the desired values (e.g. `bypass`, `swe-1-6`). Sent via ACP `session/set_config_option` after each `session/new`. |
+| `strict_default_config_options` | bool | `false` | When `true`, session creation fails if the agent's `session/set_config_option` response reports a `currentValue` different from the requested value (an alias given as the option's display name is accepted), or if the call errors. Responses without that option are accepted. Recommended for kiro-cli v3, which answers success for an unknown agent. Not applied when a session is resumed via `session/load`. |
+| `workflow_tail_quiet_secs` | u64 | `20` | Only with Kiro workflows enabled in `[agent].session_new_meta`. Seconds without agent output after which buffered late workflow text is posted to the thread. Must be `> 0` unless `workflow_tail_max_secs = 0`. |
+| `workflow_tail_max_secs` | u64 | `900` | Only with Kiro workflows enabled. Hard cap (seconds from the prompt response) on relaying late workflow output. `0` disables the relay. |
+
+**Example** — force Devin to bypass mode and use a specific model:
+
+```toml
+[pool]
+max_sessions = 3
+session_ttl_hours = 1
+default_config_options = { mode = "bypass", model = "swe-1-6" }
+```
 
 ---
 
@@ -489,6 +606,86 @@ allow_bot_messages = true
 
 ---
 
+## `[filestore]`
+
+Optional S3/R2-compatible object store for handling file attachments.
+
+When configured, text files exceeding the 512 KB inline limit are uploaded to the
+object store and a presigned GET URL is returned to the agent. This eliminates
+the silent-drop behavior for large files and works with any agent that can perform
+HTTP GET (no platform auth tokens required).
+
+```toml
+[filestore]
+bucket = "my-oab-files"
+region = "us-west-2"
+# endpoint = "https://<account_id>.r2.cloudflarestorage.com"  # Cloudflare R2
+# endpoint = "http://localhost:9000"                           # MinIO
+prefix = "incoming/"       # object key prefix (default: "incoming/")
+presigned_ttl = 3600       # URL expiry in seconds (default: 3600 = 1 hour)
+# max_file_size_mb = 250   # max upload size in MB (default: 250, max: 500)
+# access_key_id = "${secrets.filestore_key}"         # recommended: use secret refs
+# secret_access_key = "${secrets.filestore_secret}"  # recommended: use secret refs
+```
+
+> **Credentials best practice:** For R2 and explicit S3 credentials, always use
+> `[secrets.refs]` to resolve credentials from AWS Secrets Manager or an exec
+> provider. Avoid hardcoding credentials or relying solely on env vars in production.
+> For AWS S3 with IRSA/Pod Identity/instance roles, omit both fields entirely.
+
+| Field | Required | Default | Description |
+|-------|----------|---------|-------------|
+| `bucket` | ✅ | — | S3 bucket name |
+| `region` | ✅ | — | AWS region (use `"auto"` for Cloudflare R2) |
+| `endpoint` | ❌ | AWS default | Custom S3-compatible endpoint URL (R2, MinIO, etc.) |
+| `prefix` | ❌ | `"incoming/"` | Object key prefix for uploaded files |
+| `presigned_ttl` | ❌ | `3600` | Presigned URL expiry in seconds |
+| `max_file_size_mb` | ❌ | `250` | Maximum file size for upload in MB (hard cap: 500) |
+| `access_key_id` | ❌ | provider chain | Explicit access key (falls back to IRSA/env/config) |
+| `secret_access_key` | ❌ | provider chain | Explicit secret key |
+
+**Behavior when configured:**
+
+- Text files ≤ 512 KB: inlined into the prompt as before (unchanged)
+- Text files > 512 KB: downloaded by OAB, uploaded to S3/R2, presigned URL returned
+- PDF, ZIP, binary, and other unsupported formats (Discord/Slack): uploaded to S3/R2, presigned URL returned
+- The presigned URL requires no authentication — any HTTP GET works
+- File count cap (5 files) still applies
+- Aggregate 1 MB cap only applies to inlined files; filestore uploads bypass it
+
+**Behavior when NOT configured (default):**
+
+- Text files > 512 KB and unsupported formats are silently dropped (existing behavior)
+
+**Supported backends:**
+
+- AWS S3
+- Cloudflare R2 (S3-compatible, zero egress fees)
+- MinIO
+- Any S3-compatible object store
+
+**Build requirement:** The filestore feature is enabled by default in standard builds. When built without it (e.g. `--no-default-features`), the `[filestore]` config section is ignored and all behavior is unchanged.
+
+**Minimum IAM policy:**
+
+```json
+{
+  "Effect": "Allow",
+  "Action": [
+    "s3:PutObject",
+    "s3:GetObject",
+    "s3:AbortMultipartUpload",
+    "s3:ListMultipartUploadParts"
+  ],
+  "Resource": "arn:aws:s3:::my-oab-files/incoming/*"
+}
+```
+
+For Cloudflare R2, use the equivalent R2 API token with Object Read & Write
+permissions scoped to the bucket.
+
+---
+
 ## `[cron]`
 
 Everything cron-related lives under `[cron]`.
@@ -501,16 +698,16 @@ usercron_path = "cronjob.toml"               # relative to $HOME/.openab/, or ab
 [[cron.jobs]]
 enabled = true                               # optional, default: true
 schedule = "0 9 * * 1-5"                    # cron expression (5-field POSIX)
-channel = "123456789"                        # target channel/thread ID
+channel = "123456789012345678"               # target channel/thread ID
 message = "summarize yesterday's merged PRs" # message sent to agent
 platform = "discord"                         # optional, default: "discord"
 sender_name = "DailyOps"                     # optional, default: "openab-cron"
 timezone = "America/New_York"                # optional, default: "UTC"
-thread_id = ""                               # optional, post to existing thread
+# thread_id = "234567890123456789"           # optional, post to existing thread (omit for a new thread per run)
 
 [[cron.jobs]]
 schedule = "0 0 * * 0"
-channel = "123456789"
+channel = "123456789012345678"
 message = "generate weekly status report"
 platform = "discord"
 timezone = "UTC"
@@ -534,17 +731,17 @@ timezone = "UTC"
 | `platform` | string | `"discord"` | Target platform (`"discord"` or `"slack"`). |
 | `sender_name` | string | `"openab-cron"` | Sender attribution shown in the prompt context. |
 | `timezone` | string | `"UTC"` | IANA timezone for schedule evaluation (e.g. `"America/New_York"`, `"Europe/Berlin"`). |
-| `thread_id` | string | `""` | Optional thread ID to post into an existing thread. |
+| `thread_id` | string | — (unset) | Optional thread ID to post into an existing thread. Omit the field for a new thread per run, unless a usercron `id` pins the job to its first thread. See [Thread Behavior](cronjob.md#thread-behavior). |
 
 The external `cronjob.toml` uses `[[jobs]]` (same fields). See [Usercron docs](cronjob.md#usercron--hot-reload-with-cronjobtoml) for details.
 
 ### Usercron-only `[[jobs]]` fields
 
-These fields are valid only in the external usercron file, for example `$HOME/.openab/cronjob.toml`. They are rejected in baseline `[[cron.jobs]]` because OpenAB only writes state back to the user-managed cron file.
+These fields only take effect in the external usercron file, for example `$HOME/.openab/cronjob.toml`. `disable_on_success` is rejected in baseline `[[cron.jobs]]`; the others, including `id`, are parsed but ignored there, because OpenAB only writes state back to the user-managed cron file.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `id` | string | *required with `disable_on_success`* | Stable job ID used when the scheduler writes `enabled = false` or `thread_id` back to `cronjob.toml`. |
+| `id` | string | *required with `disable_on_success`* | Unique job ID that enables scheduler writeback of `enabled`/`thread_id` to `cronjob.toml`. See [Thread Behavior](cronjob.md#thread-behavior). |
 | `disable_on_success` | string | — | Command to run before sending the scheduled prompt. |
 | `disable_on_success_match` | string | *required with `disable_on_success`* | Marker that must appear in stdout or stderr, in addition to exit code `0`, before the job is considered complete. |
 | `disable_on_success_timeout_secs` | integer | `60` | Timeout for the completion check command. |
@@ -688,11 +885,6 @@ Each platform is auto-enabled when its env vars are present:
 |----------|-----------------|----------|
 | Telegram | `TELEGRAM_BOT_TOKEN` | `TELEGRAM_SECRET_TOKEN`, `TELEGRAM_WEBHOOK_PATH`, `TELEGRAM_RICH_MESSAGES` |
 | LINE | `LINE_CHANNEL_SECRET` | `LINE_CHANNEL_ACCESS_TOKEN` |
-| Feishu | `FEISHU_APP_ID` | `FEISHU_WEBHOOK_PATH` |
-| Google Chat | `GOOGLE_CHAT_ENABLED=true` | `GOOGLE_CHAT_SA_KEY_JSON`, `GOOGLE_CHAT_SA_KEY_FILE`, `GOOGLE_CHAT_ACCESS_TOKEN`, `GOOGLE_CHAT_AUDIENCE`, `GOOGLE_CHAT_WEBHOOK_PATH` |
-| WeCom | `WECOM_CORP_ID` | _(see wecom config)_ |
-| Teams | `TEAMS_APP_ID` | `TEAMS_WEBHOOK_PATH` |
 
 > ⚠️ **Production checklist**: Set `GATEWAY_ALLOW_ALL_CHANNELS=false` and `GATEWAY_ALLOW_ALL_USERS=false` with explicit allowlists. The defaults are permissive for development convenience.
 >
-> ⚠️ **Google Chat JWT**: When `GOOGLE_CHAT_AUDIENCE` is unset, webhook requests are **not** verified via JWT. Set this to your Google Chat app's project number or service account email in production to enable request authentication. If `GOOGLE_CHAT_SA_KEY_FILE` is set but the file cannot be read, the adapter starts without token authentication (warn logged).

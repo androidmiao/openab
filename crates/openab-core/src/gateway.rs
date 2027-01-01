@@ -1,5 +1,6 @@
 use crate::acp::ContentBlock;
 use crate::adapter::{AdapterRouter, ChannelRef, ChatAdapter, MessageRef, SenderContext};
+use crate::dispatch::Dispatcher;
 use anyhow::Result;
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
@@ -10,16 +11,18 @@ use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{error, info, warn};
 
-/// Timeout for waiting on gateway reply acknowledgement.
+/// Legacy timeout for streaming platforms that may not acknowledge normal sends.
 const GATEWAY_REPLY_TIMEOUT_SECS: u64 = 5;
+/// Acknowledged send-once replies can include bounded auth refresh (up to three
+/// 10-second requests), so allow that work to finish; unlike the legacy path,
+/// timeout is an error because the adapter promised a delivery response.
+const ACKED_GATEWAY_REPLY_TIMEOUT_SECS: u64 = 35;
 
 /// Platforms whose gateway adapter emits a `GatewayResponse` for `edit_message`
 /// so core can observe edit success or failure (used to gate the per-edit
 /// response-wait below).
 ///
-/// Today only Feishu does, because it is the only adapter with a known
-/// per-message edit cap (errcode 230072) that requires core-side recovery, and
-/// the only one wired to ack edits.
+/// No current adapter requires this (Feishu was removed in 0.11.0, #1796).
 ///
 /// NOTE: this gates the `edit_message` response-wait only. `delete_message` is
 /// unconditionally fire-and-forget (the recovery path sends fresh content
@@ -32,12 +35,55 @@ const GATEWAY_REPLY_TIMEOUT_SECS: u64 = 5;
 /// lands, replace this allowlist with a negotiated capability flag. Any new
 /// adapter that wires request/response for edits MUST be added here, or its
 /// edit failures stay invisible to core (silent failure mode).
-const EDIT_RESPONSE_PLATFORMS: &[&str] = &["feishu"];
+const EDIT_RESPONSE_PLATFORMS: &[&str] = &[];
 
 /// Whether `platform` acknowledges `edit_message` with a `GatewayResponse`.
 /// See `EDIT_RESPONSE_PLATFORMS`.
 fn platform_acks_writes(platform: &str) -> bool {
     EDIT_RESPONSE_PLATFORMS.contains(&platform)
+}
+
+/// Platforms whose gateway adapters acknowledge normal send replies with a
+/// `GatewayResponse`. This capability is independent of cosmetic streaming:
+/// a send-once adapter that reports API/auth failures needs core to retain the
+/// request id to observe them.
+const REPLY_RESPONSE_PLATFORMS: &[&str] = &[];
+
+fn platform_acks_replies(platform: &str) -> bool {
+    REPLY_RESPONSE_PLATFORMS.contains(&platform)
+}
+
+/// Preserve legacy request/response waits for streaming adapters while also
+/// supporting send-once adapters that explicitly acknowledge delivery.
+fn reply_requires_ack(platform: &str, streaming: bool) -> bool {
+    streaming || platform_acks_replies(platform)
+}
+
+/// Platforms where cosmetic (typewriter) streaming is not viable, so replies
+/// are forced send-once regardless of the configured `streaming` flag.
+///
+/// Cosmetic streaming posts a placeholder and repeatedly edits it with growing
+/// text. Without a usable edit path, those updates become duplicate messages:
+///
+/// - `line` / `lineworks`: no message-edit API.
+///
+/// NOTE: like `EDIT_RESPONSE_PLATFORMS`, this is platform identity standing in
+/// for a capability. Replace it with a negotiated capability when available;
+/// until then, add every platform that cannot support cosmetic edits here.
+const NON_STREAMING_PLATFORMS: &[&str] = &["line", "lineworks"];
+
+/// Whether cosmetic streaming (placeholder + in-place edits) is possible on
+/// `platform`. See `NON_STREAMING_PLATFORMS`. `pub(crate)` so the shared
+/// dispatch path (`AdapterRouter::stream_prompt_blocks`) can force send-once on
+/// these platforms too, not just the WebSocket `run_gateway_adapter` path.
+///
+/// Sibling gate: the embedded/unified dispatch path wraps this in
+/// `adapter::resolve_streaming`, which additionally forces send-once for
+/// `acp` (embedded-only, streams append-only deltas). An embedded-only
+/// non-streaming platform must be handled there — adding it to the shared
+/// list above covers both paths, but a platform-specific carve-out does not.
+pub(crate) fn platform_supports_streaming(platform: &str) -> bool {
+    !NON_STREAMING_PLATFORMS.contains(&platform)
 }
 
 /// Shared filter parameters for gateway event gating.
@@ -61,7 +107,7 @@ fn should_skip_event(event: &GatewayEvent, filter: &EventFilterParams) -> bool {
     }
     // Channel allowlist
     if !filter.allow_all_channels && !filter.allowed_channels.contains(&event.channel.id) {
-        tracing::info!(channel = %event.channel.id, "gateway: channel not in allowed_channels, skipping");
+        tracing::info!(channel = %redact_channel(&event.channel.id), "gateway: channel not in allowed_channels, skipping");
         return true;
     }
     // User allowlist
@@ -188,6 +234,17 @@ struct GatewayResponse {
     error: Option<String>,
 }
 
+fn gateway_delivery_result(resp: GatewayResponse) -> Result<String> {
+    if resp.success {
+        Ok(resp.message_id.unwrap_or_else(|| "gw_sent".into()))
+    } else {
+        Err(anyhow::anyhow!(
+            "gateway reported failure: {}",
+            resp.error.unwrap_or_else(|| "unspecified error".to_string())
+        ))
+    }
+}
+
 // --- GatewayAdapter: ChatAdapter over WebSocket ---
 
 type PendingRequests = Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<GatewayResponse>>>>;
@@ -208,6 +265,7 @@ pub struct GatewayAdapter {
     platform_name: &'static str,
     streaming: bool,
     streaming_placeholder: bool,
+    telegram_rich_messages: bool,
 }
 
 impl GatewayAdapter {
@@ -217,6 +275,7 @@ impl GatewayAdapter {
         platform_name: &'static str,
         streaming: bool,
         streaming_placeholder: bool,
+        telegram_rich_messages: bool,
     ) -> Self {
         Self {
             ws_tx,
@@ -224,6 +283,7 @@ impl GatewayAdapter {
             platform_name,
             streaming,
             streaming_placeholder,
+            telegram_rich_messages,
         }
     }
 
@@ -234,7 +294,7 @@ impl GatewayAdapter {
         content: &str,
         quote_message_id: Option<&str>,
     ) -> Result<MessageRef> {
-        let req_id = if self.streaming {
+        let req_id = if reply_requires_ack(self.platform_name, self.streaming) {
             Some(format!("req_{}", uuid::Uuid::new_v4()))
         } else {
             None
@@ -270,33 +330,42 @@ impl GatewayAdapter {
             return Err(e.into());
         }
         let msg_id = if let (Some(rx), Some(ref id)) = (pending_rx, &req_id) {
-            match tokio::time::timeout(std::time::Duration::from_secs(GATEWAY_REPLY_TIMEOUT_SECS), rx).await {
-                Ok(Ok(resp)) if resp.success => resp.message_id.unwrap_or_else(|| "gw_sent".into()),
-                Ok(Ok(resp)) => {
-                    // Gateway explicitly reported failure (success=false). Surface
-                    // as Err so dispatch sets ❌ instead of 🆗 over an incomplete
-                    // delivery. Examples: Feishu edit cap reached after append-new
-                    // fallback also failed; chunked send delivered N/M chunks.
-                    let err_msg = resp.error.clone()
-                        .unwrap_or_else(|| "gateway reported failure".to_string());
-                    tracing::warn!(request_id = %id, error = %err_msg, "gateway replied with failure");
-                    return Err(anyhow::anyhow!("gateway reported failure: {err_msg}"));
-                }
+            let ack_required = platform_acks_replies(self.platform_name);
+            let timeout_secs = if ack_required {
+                ACKED_GATEWAY_REPLY_TIMEOUT_SECS
+            } else {
+                GATEWAY_REPLY_TIMEOUT_SECS
+            };
+            match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), rx).await {
+                Ok(Ok(resp)) => match gateway_delivery_result(resp) {
+                    Ok(message_id) => message_id,
+                    Err(e) => {
+                        tracing::warn!(request_id = %id, error = %e, "gateway replied with failure");
+                        return Err(e);
+                    }
+                },
                 Ok(Err(_)) => {
-                    // Channel closed (gateway shutting down or pending dropped).
-                    // Maintain legacy behavior — adapters that don't implement
-                    // GatewayResponse for all reply types (LINE, Teams) rely on
-                    // this for non-failure outcomes.
+                    if ack_required {
+                        return Err(anyhow::anyhow!(
+                            "gateway acknowledgement channel closed for {}",
+                            self.platform_name
+                        ));
+                    }
+                    // Legacy streaming adapters may not acknowledge normal sends.
                     tracing::warn!(request_id = %id, "gateway response channel closed");
                     "gw_sent".into()
                 }
                 Err(_) => {
-                    // Timeout. Many adapters (LINE, Teams) intentionally do not
-                    // emit GatewayResponse for replies, so timeout is the expected
-                    // path for them. Maintain legacy behavior to avoid breaking
-                    // platforms that have not yet wired request/response feedback.
-                    tracing::warn!(request_id = %id, "gateway reply timed out");
                     self.pending.lock().await.remove(id);
+                    if ack_required {
+                        return Err(anyhow::anyhow!(
+                            "gateway delivery acknowledgement timed out after {timeout_secs}s for {}",
+                            self.platform_name
+                        ));
+                    }
+                    // Preserve legacy behavior for adapters that do not promise
+                    // a GatewayResponse for normal sends.
+                    tracing::warn!(request_id = %id, "gateway reply timed out");
                     "gw_sent".into()
                 }
             }
@@ -464,6 +533,46 @@ async fn handle_config_command(
     }
 }
 
+/// Intercept gateway slash commands (`/reset`, `/cancel`, `/model`, `/mode`, etc.)
+/// using the canonical conversation/pool key so WS and unified paths behave identically.
+async fn try_handle_slash_command(
+    trimmed: &str,
+    event: &GatewayEvent,
+    router: &AdapterRouter,
+    dispatcher: &Dispatcher,
+) -> Option<String> {
+    let conv_id = crate::adapter::conversation_id(
+        &event.platform,
+        &event.channel.id,
+        event.channel.thread_id.as_deref(),
+    );
+    let thread_key = crate::adapter::session_pool_key(
+        &event.platform,
+        &event.channel.id,
+        event.channel.thread_id.as_deref(),
+    );
+    if trimmed == "/reset" {
+        let dropped = dispatcher.cancel_buffered_thread(event.platform.as_str(), conv_id.as_ref());
+        let msg = match (router.pool().reset_session(&thread_key).await, dropped) {
+            (Ok(()), 0) => "🔄 Session reset. Start a new conversation!".to_string(),
+            (Ok(()), n) => format!(
+                "🔄 Session reset. Dropped {n} buffered message(s). Start a new conversation!"
+            ),
+            (Err(_), 0) => "⚠️ No active session to reset.".to_string(),
+            (Err(_), n) => format!("🔄 Dropped {n} buffered message(s). No active session to reset."),
+        };
+        return Some(msg);
+    }
+    if trimmed == "/cancel" {
+        let msg = match router.pool().cancel_session(&thread_key).await {
+            Ok(()) => "🛑 Cancel signal sent.".to_string(),
+            Err(e) => format!("⚠️ {e}"),
+        };
+        return Some(msg);
+    }
+    handle_config_command(trimmed, router, &thread_key).await
+}
+
 #[async_trait]
 impl ChatAdapter for GatewayAdapter {
     fn platform(&self) -> &'static str {
@@ -584,13 +693,13 @@ impl ChatAdapter for GatewayAdapter {
 
     async fn edit_message(&self, msg: &MessageRef, content: &str) -> Result<()> {
         // Use a short request/response cycle so we can react to platform-level
-        // edit failures (e.g. Feishu's 20-edits-per-message cap, errcode 230072).
+        // edit failures (e.g. platform per-message edit caps).
         // Without this, edit_message was fire-and-forget and core never saw cap
         // signals — cosmetic streaming would keep flushing forever and the final
         // edit fallback to send_message could not trigger.
         //
         // Scope intentionally limited to platforms that ack writes (see
-        // EDIT_RESPONSE_PLATFORMS). Other adapters (LINE, Teams, Slack, Discord,
+        // EDIT_RESPONSE_PLATFORMS). Other adapters (LINE, Slack, Discord,
         // …) keep the original fire-and-forget path so cosmetic streaming on
         // those platforms does not pay a response-wait penalty per flush.
         const EDIT_RESPONSE_TIMEOUT_MS: u64 = 800;
@@ -648,7 +757,7 @@ impl ChatAdapter for GatewayAdapter {
                     Ok(())
                 }
                 Err(_) => {
-                    // Timeout — feishu didn't respond within the window
+                    // Timeout — adapter didn't respond within the window
                     // (probably a slow API). Treat as success to avoid
                     // false-positive ❌; the cap-reached path already short-
                     // circuits much faster (gateway returns immediately).
@@ -657,15 +766,15 @@ impl ChatAdapter for GatewayAdapter {
                 }
             }
         } else {
-            // Non-feishu (or non-streaming): fire-and-forget, no added latency.
+            // Non-acking (or non-streaming): fire-and-forget, no added latency.
             Ok(())
         }
     }
 
     /// Override default delete_message (which falls back to edit-to-zero-width)
-    /// so platforms with native delete APIs (e.g. Feishu DELETE /im/v1/messages/{id})
-    /// can perform real deletions. Critical for the streaming-edit-cap recovery
-    /// path: when Feishu's 20-edits-per-message cap is hit and we send full
+    /// so platforms with native delete APIs can perform real deletions.
+    /// Critical for the streaming-edit-cap recovery path: when a platform's
+    /// edit cap is hit and we send full
     /// content as a fresh message, we need to remove the half-edited placeholder
     /// to avoid duplicated content. The default zero-width-edit fallback would
     /// itself fail on a cap-reached message, leaving the placeholder visible.
@@ -705,24 +814,32 @@ impl ChatAdapter for GatewayAdapter {
     fn show_streaming_placeholder(&self) -> bool {
         self.streaming_placeholder
     }
+
+    fn renders_native_tables(&self, _platform: &str) -> bool {
+        // Telegram renders markdown tables natively via Rich Messages;
+        // skip the table→code-block pre-pass for that platform only when
+        // Rich Messages is confirmed enabled.
+        self.platform_name == "telegram" && self.telegram_rich_messages
+    }
 }
 
 // --- Run the gateway adapter (connects to gateway WS, routes events to AdapterRouter) ---
 
 /// Resolved gateway configuration passed to the adapter at startup.
+/// Channel/user allowlists are NOT carried here anymore: L2/L3 enforcement for
+/// the WebSocket path moved to the shared per-platform trust registry
+/// (`AdapterRouter::gate_incoming`), seeded in main.rs with precedence
+/// `GATEWAY_*` env < `[gateway]` section < `[<platform>]` section (#1356).
 pub struct GatewayParams {
     pub url: String,
     pub platform: String,
     pub token: Option<String>,
     pub bot_username: Option<String>,
-    pub allow_all_channels: bool,
-    pub allowed_channels: Vec<String>,
-    pub allow_all_users: bool,
-    pub allowed_users: Vec<String>,
     pub allow_bot_messages: bool,
     pub trusted_bot_ids: Vec<String>,
     pub streaming: bool,
     pub streaming_placeholder: bool,
+    pub telegram_rich_messages: bool,
     pub stt: crate::config::SttConfig,
 }
 
@@ -731,20 +848,30 @@ pub async fn run_gateway_adapter(
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     dispatcher: Arc<crate::dispatch::Dispatcher>,
     router: Arc<crate::adapter::AdapterRouter>,
+    #[cfg(feature = "filestore")] filestore: Option<Arc<crate::filestore::Filestore>>,
 ) -> Result<()> {
     let platform: &'static str = Box::leak(params.platform.into_boxed_str());
 
     // Append auth token as query param if configured
     let gateway_url = params.url;
     let bot_username = params.bot_username;
-    let allow_all_channels = params.allow_all_channels;
-    let allowed_channels: HashSet<String> = params.allowed_channels.into_iter().collect();
-    let allow_all_users = params.allow_all_users;
-    let allowed_users: HashSet<String> = params.allowed_users.into_iter().collect();
     let allow_bot_messages = params.allow_bot_messages;
     let trusted_bot_ids: HashSet<String> = params.trusted_bot_ids.into_iter().collect();
-    let streaming = params.streaming;
+    // Cosmetic streaming edits a placeholder in place. On platforms without an
+    // edit API (e.g. LINE) every edit lands as a new message — growing
+    // duplicates — so force send-once mode there regardless of config.
+    let streaming = if params.streaming && !platform_supports_streaming(platform) {
+        warn!(
+            platform,
+            "streaming is enabled but this platform cannot edit messages; \
+             forcing send-once mode to avoid duplicate messages"
+        );
+        false
+    } else {
+        params.streaming
+    };
     let streaming_placeholder = params.streaming_placeholder;
+    let telegram_rich_messages = params.telegram_rich_messages;
     let stt_config = params.stt;
 
     let connect_url = match &params.token {
@@ -795,16 +922,22 @@ pub async fn run_gateway_adapter(
             platform,
             streaming,
             streaming_placeholder,
+            telegram_rich_messages,
         ));
         let slash_ws_tx = ws_tx.clone(); // for fire-and-forget slash command responses
         let mut tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
 
-        // Hoist filter params outside loop — all fields are loop-invariant
+        // Hoist filter params outside loop — all fields are loop-invariant.
+        // Structural gating (bot filter + @mention) stays in should_skip_event.
+        // L2 (channel) + L3 (identity) are enforced by the shared ingress gate
+        // (`gate_gateway_event`) below — same registry as the unified path —
+        // so channel/user checks are neutered here by passing allow-all.
+        let no_ids: HashSet<String> = HashSet::new();
         let filter = EventFilterParams {
-            allow_all_channels,
-            allowed_channels: &allowed_channels,
-            allow_all_users,
-            allowed_users: &allowed_users,
+            allow_all_channels: true,
+            allowed_channels: &no_ids,
+            allow_all_users: true,
+            allowed_users: &no_ids,
             allow_bot_messages,
             trusted_bot_ids: &trusted_bot_ids,
             bot_username: bot_username.as_deref(),
@@ -833,10 +966,35 @@ pub async fn run_gateway_adapter(
                                         continue;
                                     }
 
+                                    // Shared ingress trust gate (L2 scope + L3
+                                    // identity) — same per-platform registry as
+                                    // the unified path. Placed before slash
+                                    // handling so untrusted senders cannot
+                                    // execute /reset|/cancel|/config. The echo
+                                    // is SPAWNED, never awaited here: streaming
+                                    // send_message waits for a GatewayResponse
+                                    // that only this loop can dispatch, so an
+                                    // inline await would stall all event
+                                    // processing for the reply timeout.
+                                    match gate_gateway_event(&router, &event) {
+                                        GateOutcome::Allow => {}
+                                        GateOutcome::Deny { echo } => {
+                                            if let Some((echo_channel, msg)) = echo {
+                                                let echo_adapter = adapter.clone();
+                                                tasks.spawn(async move {
+                                                    let _ = echo_adapter
+                                                        .send_message(&echo_channel, &msg)
+                                                        .await;
+                                                });
+                                            }
+                                            continue;
+                                        }
+                                    }
+
                                     info!(
                                         platform = %event.platform,
                                         sender = %event.sender.name,
-                                        channel = %event.channel.id,
+                                        channel = %redact_channel(&event.channel.id),
                                         "gateway event received"
                                     );
 
@@ -946,10 +1104,49 @@ pub async fn run_gateway_adapter(
                                             }
                                             "text_file" => {
                                                 if let Ok(bytes) = bytes_result {
-                                                    let text = String::from_utf8_lossy(&bytes);
-                                                    extra_blocks.push(ContentBlock::Text {
-                                                        text: format!("```{}\n{}\n```", att.filename, text),
-                                                    });
+                                                    let safe_filename: String = att.filename
+                                                        .chars()
+                                                        .filter(|c| !c.is_control())
+                                                        .take(200)
+                                                        .collect();
+                                                    let size = bytes.len() as u64;
+                                                    if size <= crate::media::TEXT_INLINE_LIMIT {
+                                                        let text = String::from_utf8_lossy(&bytes);
+                                                        extra_blocks.push(ContentBlock::Text {
+                                                            text: format!("[File: {safe_filename}]\n```\n{text}\n```"),
+                                                        });
+                                                    } else {
+                                                        // Large file — upload to filestore if available
+                                                        #[cfg(feature = "filestore")]
+                                                        if let Some(ref fs) = filestore {
+                                                            if let Some((block, _)) = crate::media::upload_bytes_to_filestore_public(&att.filename, &bytes, fs).await {
+                                                                extra_blocks.push(block);
+                                                            } else {
+                                                                // Upload refused (size cap) — emit degraded hint, don't inline oversized body
+                                                                let size_kb = bytes.len() / 1024;
+                                                                tracing::warn!(filename = %att.filename, size = bytes.len(), "filestore upload refused; emitting degraded hint");
+                                                                extra_blocks.push(ContentBlock::Text {
+                                                                    text: format!(
+                                                                        "[File: {safe_filename}]\nThis file ({size_kb} KB) exceeds the configured upload limit and could not be stored."
+                                                                    ),
+                                                                });
+                                                            }
+                                                        } else {
+                                                            // No filestore configured — fall back to inline (original behavior)
+                                                            let text = String::from_utf8_lossy(&bytes);
+                                                            extra_blocks.push(ContentBlock::Text {
+                                                                text: format!("[File: {safe_filename}]\n```\n{text}\n```"),
+                                                            });
+                                                        }
+                                                        #[cfg(not(feature = "filestore"))]
+                                                        {
+                                                            // Feature not compiled — inline as before
+                                                            let text = String::from_utf8_lossy(&bytes);
+                                                            extra_blocks.push(ContentBlock::Text {
+                                                                text: format!("[File: {safe_filename}]\n```\n{text}\n```"),
+                                                            });
+                                                        }
+                                                    }
                                                 }
                                             }
                                             "audio" if stt_config.enabled => {
@@ -997,38 +1194,20 @@ pub async fn run_gateway_adapter(
                                     }
 
                                     // Slash command interception for gateway platforms
-                                    // (Feishu/LINE/Telegram don't have native slash commands)
+                                    // (LINE/Telegram don't have native slash commands)
                                     // Use fire-and-forget send — slash command responses don't
                                     // need message_id for streaming edits.
                                     let trimmed = prompt.trim();
-                                    if trimmed == "/reset" {
-                                        let thread_id_str = event.channel.thread_id.as_deref().unwrap_or(&event.channel.id);
-                                        let thread_key = format!("{}:{}", event.platform, thread_id_str);
-                                        let dropped = dispatcher.cancel_buffered_thread(event.platform.as_str(), thread_id_str);
-                                        let msg = match (router.pool().reset_session(&thread_key).await, dropped) {
-                                            (Ok(()), 0) => "🔄 Session reset. Start a new conversation!".to_string(),
-                                            (Ok(()), n) => format!("🔄 Session reset. Dropped {n} buffered message(s). Start a new conversation!"),
-                                            (Err(_), 0) => "⚠️ No active session to reset.".to_string(),
-                                            (Err(_), n) => format!("🔄 Dropped {n} buffered message(s). No active session to reset."),
-                                        };
-                                        let _ = send_fire_and_forget(&slash_ws_tx, &channel, &msg).await;
-                                        continue;
-                                    }
-                                    if trimmed == "/cancel" {
-                                        let thread_key = format!("{}:{}", event.platform, event.channel.thread_id.as_deref().unwrap_or(&event.channel.id));
-                                        let msg = match router.pool().cancel_session(&thread_key).await {
-                                            Ok(()) => "🛑 Cancel signal sent.".to_string(),
-                                            Err(e) => format!("⚠️ {e}"),
-                                        };
-                                        let _ = send_fire_and_forget(&slash_ws_tx, &channel, &msg).await;
-                                        continue;
-                                    }
+                                    if let Some(msg) = try_handle_slash_command(
+                                        trimmed,
+                                        &event,
+                                        &router,
+                                        &dispatcher,
+                                    )
+                                    .await
                                     {
-                                        let thread_key = format!("{}:{}", event.platform, event.channel.thread_id.as_deref().unwrap_or(&event.channel.id));
-                                        if let Some(msg) = handle_config_command(trimmed, &router, &thread_key).await {
-                                            let _ = send_fire_and_forget(&slash_ws_tx, &channel, &msg).await;
-                                            continue;
-                                        }
+                                        let _ = send_fire_and_forget(&slash_ws_tx, &channel, &msg).await;
+                                        continue;
                                     }
 
                                     tasks.spawn(async move {
@@ -1048,29 +1227,19 @@ pub async fn run_gateway_adapter(
                                             channel.clone()
                                         };
 
-                                        let thread_id = thread_channel
-                                            .thread_id
-                                            .as_deref()
-                                            .unwrap_or(&thread_channel.channel_id);
+                                        let conv_id = thread_channel.conversation_id();
                                         let thread_key = dispatcher.key(
                                             &thread_channel.platform,
-                                            thread_id,
+                                            conv_id.as_ref(),
                                             &sender_id,
                                         );
-                                        let estimated_tokens =
-                                            crate::dispatch::estimate_tokens(&prompt, &extra_blocks);
-                                        let buf_msg = crate::dispatch::BufferedMessage {
+                                        let buf_msg = crate::dispatch::BufferedMessage::new(
                                             sender_json,
                                             sender_name,
                                             prompt,
                                             extra_blocks,
                                             trigger_msg,
-                                            arrived_at: std::time::Instant::now(),
-                                            estimated_tokens,
-                                            // TODO: implement gateway multibot detection
-                                            other_bot_present: false,
-                                            recipient: None, // Slack-only (assistant mode); N/A for gateway
-                                        };
+                                        );
                                         if let Err(e) = dispatcher
                                             .submit(thread_key, thread_channel, adapter, buf_msg)
                                             .await
@@ -1115,7 +1284,6 @@ pub async fn run_gateway_adapter(
     } // outer reconnect loop
 }
 
-
 // --- Public API for unified mode (Phase 2) ---
 
 /// Context required to process a gateway event without a WebSocket connection.
@@ -1124,14 +1292,12 @@ pub struct GatewayEventContext {
     pub adapter: Arc<dyn ChatAdapter>,
     pub dispatcher: Arc<crate::dispatch::Dispatcher>,
     pub router: Arc<crate::adapter::AdapterRouter>,
-    pub allow_all_channels: bool,
-    pub allowed_channels: HashSet<String>,
-    pub allow_all_users: bool,
-    pub allowed_users: HashSet<String>,
     pub allow_bot_messages: bool,
     pub trusted_bot_ids: HashSet<String>,
     pub bot_username: Option<String>,
     pub stt_config: crate::config::SttConfig,
+    #[cfg(feature = "filestore")]
+    pub filestore: Option<Arc<crate::filestore::Filestore>>,
 }
 
 /// Process a single gateway event JSON string and submit to the dispatcher.
@@ -1162,6 +1328,83 @@ fn echo_allowed(key: &str) -> bool {
     }
 }
 
+/// Outcome of the shared ingress trust gate. `Deny { echo }` carries the
+/// throttled request-access echo payload (channel + message) when the deny is
+/// an identity deny and the per-sender throttle admits it; the CALLER decides
+/// how to deliver it. Delivery must NOT be awaited inline inside the WS event
+/// loop: `GatewayAdapter::send_message` (streaming mode) waits for a
+/// `GatewayResponse` that is dispatched by that same loop — awaiting there
+/// would stall all event processing for the reply timeout. The WS path spawns
+/// the echo; the unified path (axum/bridge task) awaits it directly.
+enum GateOutcome {
+    Allow,
+    Deny { echo: Option<(ChannelRef, String)> },
+}
+
+/// Shared ingress trust gate for gateway events — used by BOTH the standalone
+/// WebSocket path (`run_gateway_adapter`) and the unified path
+/// (`process_gateway_event`), so L2 (channel scope) and L3 (identity) are
+/// enforced by the same per-platform registry regardless of deployment mode
+/// (#1356 Phase 1c prerequisite).
+///
+/// On `DenyIdentity`, returns the throttled request-access echo payload; on
+/// `DenyScope` (and any future variant), denies silently — scope is not a
+/// security boundary, so no echo.
+///
+/// Phase 1: `is_dm = false` preserves today's behavior where gateway DMs are
+/// evaluated against the channel allowlist like any other channel (the
+/// `allow_dm` surface semantics arrive with the per-platform trust flip).
+/// TODO(phase-2): derive is_dm from the event/ChannelRef carrier so the
+/// `allow_dm` L2 surface can be enforced and tested for gateway platforms.
+fn gate_gateway_event(router: &crate::adapter::AdapterRouter, event: &GatewayEvent) -> GateOutcome {
+    let decision =
+        router.gate_incoming(&event.platform, &event.channel.id, false, &event.sender.id);
+    match decision {
+        crate::trust::Decision::Allow => GateOutcome::Allow,
+        crate::trust::Decision::DenyIdentity => {
+            // L3 identity deny → echo the sender their ID so they can request
+            // access (throttled to avoid amplification). Bots never reach here
+            // (should_skip_event handles bot admission; L3 is human-only).
+            tracing::info!(
+                platform = %event.platform,
+                sender = %event.sender.id,
+                channel = %redact_channel(&event.channel.id),
+                "gateway event denied (identity); echoing request-access"
+            );
+            let throttle_key = format!("{}:{}", event.platform, event.sender.id);
+            let echo = if echo_allowed(&throttle_key) {
+                let echo_channel = ChannelRef {
+                    platform: event.platform.clone(),
+                    channel_id: event.channel.id.clone(),
+                    thread_id: event.channel.thread_id.clone(),
+                    parent_id: None,
+                    origin_event_id: Some(event.event_id.clone()),
+                };
+                let msg = format!(
+                    "⚠️ You are not on this bot's trusted list.\nYour ID: {}\nAsk the admin to add it to allowed_users.",
+                    event.sender.id
+                );
+                Some((echo_channel, msg))
+            } else {
+                None
+            };
+            GateOutcome::Deny { echo }
+        }
+        // DenyScope (and any future variant) → silent drop (scope is not a
+        // security boundary; no request-access echo).
+        _ => {
+            tracing::info!(
+                platform = %event.platform,
+                sender = %event.sender.id,
+                channel = %redact_channel(&event.channel.id),
+                ?decision,
+                "gateway event denied (scope); silent"
+            );
+            GateOutcome::Deny { echo: None }
+        }
+    }
+}
+
 pub async fn process_gateway_event(
     event_json: &str,
     ctx: &GatewayEventContext,
@@ -1188,53 +1431,14 @@ pub async fn process_gateway_event(
     }
 
     // Shared ingress trust gate (L2 scope + L3 identity), keyed by platform.
-    // Phase 1: `is_dm = false` preserves today's behavior where gateway DMs are
-    // evaluated against the channel allowlist like any other channel (the
-    // `allow_dm` surface semantics arrive with the per-platform trust flip).
-    // TODO(phase-2): derive is_dm from the event/ChannelRef carrier so the
-    // `allow_dm` L2 surface can be enforced and tested for gateway platforms.
-    let decision =
-        ctx.router
-            .gate_incoming(&event.platform, &event.channel.id, false, &event.sender.id);
-    match decision {
-        crate::trust::Decision::Allow => {}
-        crate::trust::Decision::DenyIdentity => {
-            // L3 identity deny → echo the sender their ID so they can request
-            // access (throttled to avoid amplification). Bots never reach here
-            // (should_skip_event handles bot admission; L3 is human-only).
-            tracing::info!(
-                platform = %event.platform,
-                sender = %event.sender.id,
-                channel = %event.channel.id,
-                "gateway event denied (identity); echoing request-access"
-            );
-            let throttle_key = format!("{}:{}", event.platform, event.sender.id);
-            if echo_allowed(&throttle_key) {
-                let echo_channel = ChannelRef {
-                    platform: event.platform.clone(),
-                    channel_id: event.channel.id.clone(),
-                    thread_id: event.channel.thread_id.clone(),
-                    parent_id: None,
-                    origin_event_id: Some(event.event_id.clone()),
-                };
-                let echo = format!(
-                    "⚠️ You are not on this bot's trusted list.\nYour ID: {}\nAsk the admin to add it to allowed_users.",
-                    event.sender.id
-                );
-                let _ = ctx.adapter.send_message(&echo_channel, &echo).await;
+    // Awaiting echo delivery here is safe: this runs on the axum/bridge task,
+    // not inside the WS event loop.
+    match gate_gateway_event(&ctx.router, &event) {
+        GateOutcome::Allow => {}
+        GateOutcome::Deny { echo } => {
+            if let Some((echo_channel, msg)) = echo {
+                let _ = ctx.adapter.send_message(&echo_channel, &msg).await;
             }
-            return Ok(false);
-        }
-        // DenyScope (and any future variant) → silent drop (scope is not a
-        // security boundary; no request-access echo).
-        _ => {
-            tracing::info!(
-                platform = %event.platform,
-                sender = %event.sender.id,
-                channel = %event.channel.id,
-                ?decision,
-                "gateway event denied (scope); silent"
-            );
             return Ok(false);
         }
     }
@@ -1242,7 +1446,7 @@ pub async fn process_gateway_event(
     tracing::info!(
         platform = %event.platform,
         sender = %event.sender.name,
-        channel = %event.channel.id,
+        channel = %redact_channel(&event.channel.id),
         "gateway event received (unified)"
     );
 
@@ -1327,10 +1531,49 @@ pub async fn process_gateway_event(
             "text_file" => {
                 match bytes_result {
                     Ok(bytes) => {
-                        let text = String::from_utf8_lossy(&bytes);
-                        extra_blocks.push(ContentBlock::Text {
-                            text: format!("```{}\n{}\n```", att.filename, text),
-                        });
+                        let safe_filename: String = att.filename
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .take(200)
+                            .collect();
+                        let size = bytes.len() as u64;
+                        if size <= crate::media::TEXT_INLINE_LIMIT {
+                            let text = String::from_utf8_lossy(&bytes);
+                            extra_blocks.push(ContentBlock::Text {
+                                text: format!("[File: {safe_filename}]\n```\n{text}\n```"),
+                            });
+                        } else {
+                            // Large file — upload to filestore if available
+                            #[cfg(feature = "filestore")]
+                            if let Some(ref fs) = ctx.filestore {
+                                if let Some((block, _)) = crate::media::upload_bytes_to_filestore_public(&att.filename, &bytes, fs).await {
+                                    extra_blocks.push(block);
+                                } else {
+                                    // Upload refused (size cap) — emit degraded hint, don't inline oversized body
+                                    let size_kb = bytes.len() / 1024;
+                                    tracing::warn!(filename = %att.filename, size = bytes.len(), "filestore upload refused; emitting degraded hint");
+                                    extra_blocks.push(ContentBlock::Text {
+                                        text: format!(
+                                            "[File: {safe_filename}]\nThis file ({size_kb} KB) exceeds the configured upload limit and could not be stored."
+                                        ),
+                                    });
+                                }
+                            } else {
+                                // No filestore configured — fall back to inline (original behavior)
+                                let text = String::from_utf8_lossy(&bytes);
+                                extra_blocks.push(ContentBlock::Text {
+                                    text: format!("[File: {safe_filename}]\n```\n{text}\n```"),
+                                });
+                            }
+                            #[cfg(not(feature = "filestore"))]
+                            {
+                                // Feature not compiled — inline as before
+                                let text = String::from_utf8_lossy(&bytes);
+                                extra_blocks.push(ContentBlock::Text {
+                                    text: format!("[File: {safe_filename}]\n```\n{text}\n```"),
+                                });
+                            }
+                        }
                     }
                     Err(e) => {
                         tracing::warn!(filename = %att.filename, error = %e, "gateway text_file read failed");
@@ -1373,34 +1616,16 @@ pub async fn process_gateway_event(
     // Slash command interception
     let prompt = event.content.text.clone();
     let trimmed = prompt.trim();
-    if trimmed == "/reset" {
-        let thread_id_str = event.channel.thread_id.as_deref().unwrap_or(&event.channel.id);
-        let thread_key = format!("{}:{}", event.platform, thread_id_str);
-        let dropped = ctx.dispatcher.cancel_buffered_thread(event.platform.as_str(), thread_id_str);
-        let msg = match (ctx.router.pool().reset_session(&thread_key).await, dropped) {
-            (Ok(()), 0) => "🔄 Session reset. Start a new conversation!".to_string(),
-            (Ok(()), n) => format!("🔄 Session reset. Dropped {n} buffered message(s). Start a new conversation!"),
-            (Err(_), 0) => "⚠️ No active session to reset.".to_string(),
-            (Err(_), n) => format!("🔄 Dropped {n} buffered message(s). No active session to reset."),
-        };
-        let _ = ctx.adapter.send_message(&channel, &msg).await;
-        return Ok(false);
-    }
-    if trimmed == "/cancel" {
-        let thread_key = format!("{}:{}", event.platform, event.channel.thread_id.as_deref().unwrap_or(&event.channel.id));
-        let msg = match ctx.router.pool().cancel_session(&thread_key).await {
-            Ok(()) => "🛑 Cancel signal sent.".to_string(),
-            Err(e) => format!("⚠️ {e}"),
-        };
-        let _ = ctx.adapter.send_message(&channel, &msg).await;
-        return Ok(false);
-    }
+    if let Some(msg) = try_handle_slash_command(
+        trimmed,
+        &event,
+        &ctx.router,
+        &ctx.dispatcher,
+    )
+    .await
     {
-        let thread_key = format!("{}:{}", event.platform, event.channel.thread_id.as_deref().unwrap_or(&event.channel.id));
-        if let Some(msg) = handle_config_command(trimmed, &ctx.router, &thread_key).await {
-            let _ = ctx.adapter.send_message(&channel, &msg).await;
-            return Ok(false);
-        }
+        let _ = ctx.adapter.send_message(&channel, &msg).await;
+        return Ok(false);
     }
 
     // Submit to dispatcher
@@ -1425,28 +1650,19 @@ pub async fn process_gateway_event(
             channel.clone()
         };
 
-        let thread_id = thread_channel
-            .thread_id
-            .as_deref()
-            .unwrap_or(&thread_channel.channel_id);
+        let conv_id = thread_channel.conversation_id();
         let thread_key = dispatcher.key(
             &thread_channel.platform,
-            thread_id,
+            conv_id.as_ref(),
             &sender_id,
         );
-        let estimated_tokens =
-            crate::dispatch::estimate_tokens(&prompt, &extra_blocks);
-        let buf_msg = crate::dispatch::BufferedMessage {
+        let buf_msg = crate::dispatch::BufferedMessage::new(
             sender_json,
             sender_name,
             prompt,
             extra_blocks,
             trigger_msg,
-            arrived_at: std::time::Instant::now(),
-            estimated_tokens,
-            other_bot_present: false,
-            recipient: None,
-        };
+        );
         if let Err(e) = dispatcher
             .submit(thread_key, thread_channel, adapter, buf_msg)
             .await
@@ -1472,6 +1688,100 @@ fn format_size(n: u64) -> String {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn line_cannot_stream_and_is_forced_send_once() {
+        // LINE has no message-edit API, so cosmetic streaming is impossible.
+        assert!(!platform_supports_streaming("line"));
+    }
+
+    #[test]
+    fn send_once_non_ack_platform_and_streaming_ack_behavior() {
+        assert!(!reply_requires_ack("line", false));
+        // Preserve legacy behavior: streaming adapters still carry request IDs.
+        assert!(reply_requires_ack("discord", true));
+    }
+
+    #[test]
+    fn acknowledged_reply_failure_is_propagated() {
+        let err = gateway_delivery_result(GatewayResponse {
+            schema: "openab.gateway.response.v1".into(),
+            request_id: "req_test".into(),
+            success: false,
+            thread_id: None,
+            message_id: None,
+            error: Some("gateway API returned 403".into()),
+        })
+        .expect_err("success=false must reach core as Err");
+        assert!(err.to_string().contains("gateway API returned 403"));
+    }
+
+    #[test]
+    fn editable_platforms_still_allow_streaming() {
+        for platform in ["telegram", "slack", "discord"] {
+            assert!(
+                platform_supports_streaming(platform),
+                "{platform} should still support streaming",
+            );
+        }
+    }
+
+    #[test]
+    fn ws_path_filter_is_structural_only() {
+        // The WS path's hoisted filter neuters channel/user checks (allow-all)
+        // because L2/L3 moved to the shared trust registry (#1356 Phase 1c
+        // prerequisite). This pins the two properties that combination relies
+        // on: unknown channels/users PASS the structural filter (the gate
+        // decides), while bot admission and @mention gating still apply.
+        let no_ids: HashSet<String> = HashSet::new();
+        let trusted: HashSet<String> = ["good-bot".to_string()].into_iter().collect();
+        let filter = EventFilterParams {
+            allow_all_channels: true,
+            allowed_channels: &no_ids,
+            allow_all_users: true,
+            allowed_users: &no_ids,
+            allow_bot_messages: false,
+            trusted_bot_ids: &trusted,
+            bot_username: Some("mybot"),
+        };
+
+        // Unknown human in unknown channel: structural filter passes it through.
+        let ev = make_event(
+            false,
+            "stranger",
+            "unlisted-channel",
+            "private",
+            None,
+            vec!["mybot"],
+        );
+        assert!(!should_skip_event(&ev, &filter));
+
+        // Untrusted bot still skipped (structural, stays on this path).
+        let ev = make_event(
+            true,
+            "evil-bot",
+            "unlisted-channel",
+            "private",
+            None,
+            vec![],
+        );
+        assert!(should_skip_event(&ev, &filter));
+
+        // Trusted bot admitted.
+        let ev = make_event(
+            true,
+            "good-bot",
+            "unlisted-channel",
+            "private",
+            None,
+            vec![],
+        );
+        assert!(!should_skip_event(&ev, &filter));
+
+        // Group without @mention still skipped (structural, stays on this path).
+        let ev = make_event(false, "stranger", "group-1", "group", None, vec![]);
+        assert!(should_skip_event(&ev, &filter));
+    }
 
     #[test]
     fn echo_allowed_throttles_repeat_within_window() {
@@ -1603,5 +1913,228 @@ mod tests {
         filter.bot_username = Some("mybot");
         let event = make_event(false, "u1", "ch1", "group", Some("thread1"), vec![]);
         assert!(!should_skip_event(&event, &filter));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn telegram_same_thread_id_across_groups_creates_distinct_sessions_and_isolates_cancel() {
+        use crate::acp::connection::mock_agent;
+        use crate::acp::SessionPool;
+        use crate::config::{AgentConfig, ReactionsConfig};
+        use crate::dispatch::{BatchGrouping, Dispatcher, DEFAULT_CONSUMER_IDLE_TIMEOUT};
+        use crate::markdown::TableMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cancel_log = dir.path().join("cancels.log");
+        let spawn_log = dir.path().join("spawns.log");
+        let script = format!(
+            "printf '%s\\n' \"$OPENAB_THREAD_KEY\" >> '{}'\n\
+             while IFS= read -r l; do\n\
+             case \"$l\" in\n\
+             *'\"method\":\"initialize\"'*) echo '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"agentInfo\":{{\"name\":\"mock\"}}}}}}';;\n\
+             *'\"method\":\"session/new\"'*) echo '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"sessionId\":\"s-mock\"}}}}';;\n\
+             *'\"method\":\"session/cancel\"'*) printf '%s\\n' \"$OPENAB_THREAD_KEY\" >> '{}';;\n\
+             esac\n\
+             done",
+            spawn_log.display(),
+            cancel_log.display(),
+        );
+        let agent = AgentConfig {
+            command: "sh".into(),
+            args: mock_agent::args(script),
+            working_dir: "/tmp".into(),
+            env: HashMap::new(),
+            inherit_env: vec![],
+            command_explicit: true,
+            session_new_meta: None,
+        };
+        let pool = Arc::new(SessionPool::new_in(
+            agent,
+            4,
+            60,
+            HashMap::new(),
+            dir.path().join("state"),
+        ));
+        let router = Arc::new(AdapterRouter::new(
+            pool.clone(),
+            ReactionsConfig::default(),
+            TableMode::Off,
+            60,
+            10,
+            HashMap::new(),
+            dir.path().to_path_buf(),
+        ));
+        let dispatcher = Arc::new(Dispatcher::with_idle_timeout(
+            router.clone(),
+            10,
+            24_000,
+            BatchGrouping::Thread,
+            DEFAULT_CONSUMER_IDLE_TIMEOUT,
+        ));
+
+        let ch_a = ChannelRef {
+            platform: "telegram".into(),
+            channel_id: "-1001111111111".into(),
+            thread_id: Some("42".into()),
+            parent_id: None,
+            origin_event_id: None,
+        };
+        let ch_b = ChannelRef {
+            platform: "telegram".into(),
+            channel_id: "-1002222222222".into(),
+            thread_id: Some("42".into()),
+            parent_id: None,
+            origin_event_id: None,
+        };
+        let key_a = ch_a.pool_key();
+        let key_b = ch_b.pool_key();
+        assert_eq!(key_a, "telegram:-1001111111111:42");
+        assert_eq!(key_b, "telegram:-1002222222222:42");
+        assert_ne!(key_a, key_b);
+
+        // Two distinct sessions are created for the same message_thread_id in two groups.
+        assert!(pool.get_or_create(&key_a, None).await.unwrap());
+        assert!(pool.get_or_create(&key_b, None).await.unwrap());
+        assert!(pool.has_active_session(&key_a).await);
+        assert!(pool.has_active_session(&key_b).await);
+
+        let spawned = std::fs::read_to_string(&spawn_log).unwrap();
+        let spawned_lines: Vec<&str> = spawned.lines().collect();
+        assert_eq!(
+            spawned_lines,
+            vec![
+                "telegram:-1001111111111:42",
+                "telegram:-1002222222222:42",
+            ]
+        );
+
+        // /cancel in group A cancels ONLY group A's session, leaving group B untouched.
+        let mut cancel_a: GatewayEvent = serde_json::from_value(serde_json::json!({
+            "schema": "openab.gateway.event.v1",
+            "event_id": "evt_cancel_a",
+            "timestamp": "",
+            "platform": "telegram",
+            "channel": { "id": "-1001111111111", "type": "supergroup", "thread_id": "42" },
+            "sender": { "id": "u1", "name": "user1", "display_name": "User 1", "is_bot": false },
+            "content": { "type": "text", "text": "/cancel" },
+            "mentions": [],
+            "message_id": "msg_cancel_a"
+        }))
+        .unwrap();
+        let reply = try_handle_slash_command("/cancel", &cancel_a, &router, &dispatcher)
+            .await
+            .expect("/cancel must be intercepted");
+        assert_eq!(reply, "🛑 Cancel signal sent.");
+
+        // Poll briefly for the mock shell process to flush its cancel log line.
+        for _ in 0..40 {
+            if std::fs::read_to_string(&cancel_log)
+                .map(|s| !s.is_empty())
+                .unwrap_or(false)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let cancelled = std::fs::read_to_string(&cancel_log).unwrap_or_default();
+        assert_eq!(
+            cancelled.lines().collect::<Vec<_>>(),
+            vec!["telegram:-1001111111111:42"]
+        );
+
+        // /reset in group A drops only group A's session; group B remains active.
+        cancel_a.content.text = "/reset".into();
+        let reset_reply = try_handle_slash_command("/reset", &cancel_a, &router, &dispatcher)
+            .await
+            .expect("/reset must be intercepted");
+        assert!(reset_reply.contains("Session reset"), "{reset_reply}");
+        assert!(!pool.has_active_session(&key_a).await);
+        assert!(pool.has_active_session(&key_b).await);
+
+        pool.shutdown().await;
+    }
+}
+
+/// Render a channel id for logs, hashing it when it is an ACP channel or session id.
+///
+/// An ACP `channel_id` is `acp_<uuid>` and the session id is `sess_<same uuid>`, so the two are
+/// mutually derivable: either form printed in full IS a resume credential. Anyone reading operator
+/// logs could resume the session, and logs travel further than the sessions they describe.
+///
+/// **The uuid is hashed, not the prefixed string.** One session reaches this function as
+/// `acp_<uuid>` and elsewhere as `sess_<uuid>`; hashing the whole string gives those two forms a
+/// different tag each, and a third different again from [`crate::redact::redact_session_ids`] and
+/// the gateway's `redact_id`, which strip the prefix first. Several tags for one session defeat the
+/// only purpose the tag has — following that session across logs — more completely than not
+/// redacting would, and it has already read as zero overlap between two logs describing the same
+/// session.
+///
+/// Only ACP ids are hashed. A Discord or Slack channel id is a public identifier that operators
+/// legitimately grep for, and redacting it would cost real debuggability to protect nothing.
+///
+/// Copies of this function live in `openab-gateway` and `openab-mcp` because those crates
+/// deliberately do not depend on this one. Each is pinned to the same vector; where a crate has a
+/// redactor of its own, its test compares against that rather than against a copied literal.
+fn redact_channel(id: &str) -> String {
+    let Some(uuid) = id
+        .strip_prefix("acp_")
+        .or_else(|| id.strip_prefix("sess_"))
+        .filter(|uuid| !uuid.is_empty())
+    else {
+        return id.to_string();
+    };
+    use sha2::{Digest as _, Sha256};
+    let digest = Sha256::digest(uuid.as_bytes());
+    let short: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
+    format!("#{short}")
+}
+
+#[cfg(test)]
+mod redact_channel_tests {
+    const CHANNEL: &str = "acp_00000000-0000-0000-0000-000000000000";
+    const SESSION: &str = "sess_00000000-0000-0000-0000-000000000000";
+
+    /// The tag for a given session must be IDENTICAL in every crate that logs a channel id, and
+    /// identical across the two forms one session is addressed by.
+    ///
+    /// `#12b9377c` is the uuid's tag, shared with `redact_session_ids` and the gateway's
+    /// `redact_id`. It used to be `#850414fa` here, the hash of the whole `acp_<uuid>` string, which
+    /// is why one session could appear under two tags depending on which log you were reading.
+    ///
+    /// The literal is pinned in all three crates, but this crate has its own redactor, so the
+    /// assertion that matters is the comparison against it: a divergence then fails without anyone
+    /// having to remember to update three copied literals.
+    #[test]
+    fn an_acp_id_hashes_its_uuid_to_the_shared_vector_and_others_pass_through() {
+        assert_eq!(
+            super::redact_channel(CHANNEL),
+            "#12b9377c",
+            "ACP channel ids must hash to the tag the other crates produce for the same session"
+        );
+        assert_eq!(
+            super::redact_channel(SESSION),
+            "#12b9377c",
+            "both forms of one session must share a tag — hashing the prefix is what split them"
+        );
+        assert_eq!(
+            super::redact_channel(CHANNEL),
+            crate::redact::redact_session_ids(CHANNEL),
+            "this crate's two redactors must agree without relying on a copied literal"
+        );
+        assert_eq!(
+            super::redact_channel(SESSION),
+            crate::redact::redact_session_ids(SESSION),
+            "including on the session form, which used to pass through here unredacted"
+        );
+        assert_eq!(
+            super::redact_channel("1234567890"),
+            "1234567890",
+            "a non-ACP channel id is a public identifier and must stay greppable"
+        );
+        assert_eq!(
+            super::redact_channel("-"),
+            "-",
+            "the no-session sentinel must not be hashed into something that looks like a session"
+        );
     }
 }

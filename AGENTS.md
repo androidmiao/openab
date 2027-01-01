@@ -31,7 +31,7 @@ src/
 ```
 
 **Helm chart:** `charts/openab/` — Go templates, values.yaml, NOTES.txt
-**Gateway:** `gateway/` — standalone Rust binary for Telegram/LINE/Teams
+**Gateway:** `gateway/` — standalone Rust binary for Telegram/LINE
 **Docs:** `docs/` — user-facing guides, ADRs, config reference
 
 ## Message Flow
@@ -142,10 +142,15 @@ cargo check --target x86_64-pc-windows-gnu
 - Commit message: `type(scope): description` — types: `feat`, `fix`, `docs`, `refactor`, `test`, `ci`, `build`
 - Include regression tests for bug fixes
 - Reference issues: `Closes #123` or `Fixes #456`
+- Every PR must include the Review Contract required by [`docs/review-contract.md`](docs/review-contract.md)
+- Round 1 may challenge and then freezes the contract; later rounds review only unresolved findings, incremental changes, regressions, and frozen acceptance criteria
+- Classify post-freeze findings as `ORIGINAL`, `REGRESSION`, `NEW EVIDENCE`, or `SCOPE EXPANSION`; scope expansion is a non-blocking follow-up unless direct correctness, security, or data-loss evidence passes the Late Blocker Gate
+- Use the default three-stage stopping rule: full review, fix verification, final regression check; only a maintainer/owner may revise the contract or authorize another round
 
 ## ADRs
 
 Read `docs/adr/` before implementing features in these areas:
+- Agent control plane / inter-agent delegation → `docs/adr/agent-control-plane.md`
 - Cron scheduler → `docs/adr/basic-cronjob.md`
 - Custom Gateway → `docs/adr/custom-gateway.md`
 - LINE adapter → `docs/adr/line-adapter.md`

@@ -2,15 +2,19 @@
 # Expects pre-built binaries at build context paths:
 #   ./bin/openab          (required for all targets)
 #   ./bin/openab-agent    (required for native target)
-#   ./bin/agy-acp         (required for antigravity target)
 #
 # Usage: docker build --target <agent> -f Dockerfile.package --build-context bins=./bin .
+
+# Pinned so the shipped Node.js version is explicit; bump it on Node security
+# releases. Nightly passes just the major (22 / 24) to float to the latest.
+ARG NODE22_VERSION=22.24.0
+ARG NODE24_VERSION=24.24.0
 
 # =============================================================================
 # Stage: bins — pre-built binaries passed in via build context
 # =============================================================================
 FROM scratch AS bins
-COPY openab openab-agent* agy-acp* /
+COPY openab openab-agent* /
 
 # =============================================================================
 # Stage: base-debian — shared runtime base for debian-based agents
@@ -30,7 +34,7 @@ RUN useradd -m -s /bin/bash -u 1000 agent
 # =============================================================================
 # Stage: base-node — shared runtime base for node-based agents
 # =============================================================================
-FROM node:22-trixie-slim AS base-node
+FROM node:${NODE22_VERSION}-trixie-slim AS base-node
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl procps ripgrep tini bubblewrap socat unzip git \
     && rm -rf /var/lib/apt/lists/*
@@ -45,11 +49,35 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
 # Target: kiro (default)
 # =============================================================================
 FROM base-debian AS kiro
-ARG KIRO_CLI_VERSION=2.8.1
+ARG KIRO_CLI_VERSION=3.5.0
+# Optional immutable content identifiers for the nightly `latest` path. Release
+# and pre-beta builds leave these empty and retain their pinned SHA256 checks.
+ARG KIRO_ETAG_AMD64=
+ARG KIRO_ETAG_ARM64=
+ARG KIRO_SHA256_AMD64=7f9bb76921f477125629619450d5942e160942aba9dd8cdc4a66f7678a20c56d
+ARG KIRO_SHA256_ARM64=ed45f387bca9356d1e767022a7cb504c3fbda20d3881c55c7d771877335ceec0
 RUN ARCH=$(dpkg --print-architecture) && \
-    if [ "$ARCH" = "arm64" ]; then URL="https://prod.download.cli.kiro.dev/stable/${KIRO_CLI_VERSION}/kirocli-aarch64-linux.zip"; \
-    else URL="https://prod.download.cli.kiro.dev/stable/${KIRO_CLI_VERSION}/kirocli-x86_64-linux.zip"; fi && \
-    curl --proto '=https' --tlsv1.2 -sSf --retry 3 --retry-delay 5 "$URL" -o /tmp/kirocli.zip && \
+    if [ "$ARCH" = "arm64" ]; then \
+      URL="https://prod.download.cli.kiro.dev/stable/${KIRO_CLI_VERSION}/kirocli-aarch64-linux.zip"; \
+      ETAG="$KIRO_ETAG_ARM64"; \
+      SHA256="$KIRO_SHA256_ARM64"; \
+    else \
+      URL="https://prod.download.cli.kiro.dev/stable/${KIRO_CLI_VERSION}/kirocli-x86_64-linux.zip"; \
+      ETAG="$KIRO_ETAG_AMD64"; \
+      SHA256="$KIRO_SHA256_AMD64"; \
+    fi && \
+    if [ -n "$ETAG" ]; then \
+      curl --proto '=https' --tlsv1.2 -sSf --retry 3 --retry-delay 5 \
+        -H "If-Match: \"$ETAG\"" "$URL" -o /tmp/kirocli.zip; \
+    else \
+      curl --proto '=https' --tlsv1.2 -sSf --retry 3 --retry-delay 5 \
+        "$URL" -o /tmp/kirocli.zip; \
+    fi && \
+    if [ -n "$SHA256" ]; then \
+      echo "$SHA256  /tmp/kirocli.zip" | sha256sum -c -; \
+    elif [ -z "$ETAG" ]; then \
+      echo "Kiro download requires SHA256 or a strong ETag" >&2; exit 1; \
+    fi && \
     unzip /tmp/kirocli.zip -d /tmp && \
     cp /tmp/kirocli/bin/* /usr/local/bin/ && \
     chmod +x /usr/local/bin/kiro-cli* && \
@@ -71,10 +99,9 @@ CMD ["openab", "run", "-c", "/etc/openab/config.toml"]
 # Target: claude
 # =============================================================================
 FROM base-node AS claude
-ARG CLAUDE_AGENT_ACP_VERSION=0.45.0
-ARG CLAUDE_CODE_VERSION=2.1.179
+ARG CLAUDE_AGENT_ACP_VERSION=0.84.0
+ARG CLAUDE_CODE_VERSION=2.1.284
 RUN npm install -g @agentclientprotocol/claude-agent-acp@${CLAUDE_AGENT_ACP_VERSION} @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION} --retry 3
-ENV CLAUDE_CODE_EXECUTABLE=/usr/local/bin/claude
 ENV HOME=/home/node
 WORKDIR /home/node
 COPY --from=bins --chown=node:node /openab /usr/local/bin/openab
@@ -82,7 +109,7 @@ RUN mkdir -p /home/node/.claude && chown -R node:node /home/node
 USER node
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
   CMD pgrep -x openab || exit 1
-ENV OPENAB_AGENT_COMMAND="claude"
+ENV OPENAB_AGENT_COMMAND="claude-agent-acp"
 ENV OPENAB_AGENT_AUTH_COMMAND="claude auth login"
 ENTRYPOINT ["tini", "--"]
 CMD ["openab", "run", "-c", "/etc/openab/config.toml"]
@@ -91,9 +118,9 @@ CMD ["openab", "run", "-c", "/etc/openab/config.toml"]
 # Target: codex
 # =============================================================================
 FROM base-node AS codex
-ARG CODEX_ACP_VERSION=0.16.0
-ARG CODEX_VERSION=0.141.0
-RUN npm install -g @zed-industries/codex-acp@${CODEX_ACP_VERSION} @openai/codex@${CODEX_VERSION} --retry 3
+ARG CODEX_ACP_VERSION=2.7.0
+ARG CODEX_VERSION=0.166.0
+RUN npm install -g @agentclientprotocol/codex-acp@${CODEX_ACP_VERSION} @openai/codex@${CODEX_VERSION} --fetch-retries=3
 ENV HOME=/home/node
 WORKDIR /home/node
 COPY --from=bins --chown=node:node /openab /usr/local/bin/openab
@@ -107,10 +134,37 @@ ENTRYPOINT ["tini", "--"]
 CMD ["openab", "run", "-c", "/etc/openab/config.toml"]
 
 # =============================================================================
+# Target: kimi
+# =============================================================================
+FROM node:${NODE24_VERSION}-trixie-slim AS kimi
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl procps ripgrep tini bubblewrap socat unzip git \
+    && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+      -o /usr/share/keyrings/githubcli-archive-keyring.gpg && \
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+      > /etc/apt/sources.list.d/github-cli.list && \
+    apt-get update && apt-get install -y --no-install-recommends gh && \
+    rm -rf /var/lib/apt/lists/*
+ARG KIMI_CODE_VERSION=2.4.1
+RUN npm install -g @moonshot-ai/kimi-code@${KIMI_CODE_VERSION} --retry 3
+ENV HOME=/home/node
+WORKDIR /home/node
+COPY --from=bins --chown=node:node /openab /usr/local/bin/openab
+RUN mkdir -p /home/node/.kimi-code && chown -R node:node /home/node
+USER node
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
+  CMD pgrep -x openab || exit 1
+ENV OPENAB_AGENT_COMMAND="kimi acp"
+ENV OPENAB_AGENT_AUTH_COMMAND="kimi"
+ENTRYPOINT ["tini", "--"]
+CMD ["openab", "run", "-c", "/etc/openab/config.toml"]
+
+# =============================================================================
 # Target: copilot
 # =============================================================================
 FROM base-node AS copilot
-ARG COPILOT_VERSION=1.0.63
+ARG COPILOT_VERSION=1.0.105
 RUN npm install -g @github/copilot@${COPILOT_VERSION} --retry 3
 ENV HOME=/home/node
 WORKDIR /home/node
@@ -128,7 +182,7 @@ CMD ["openab", "run", "-c", "/etc/openab/config.toml"]
 # Target: cursor
 # =============================================================================
 FROM base-debian AS cursor
-ARG CURSOR_VERSION=2026.06.19-20-24-33-653a7fb
+ARG CURSOR_VERSION=2026.09.28-64d2043
 RUN ARCH=$(dpkg --print-architecture) && \
     if [ "$ARCH" = "arm64" ]; then ARCH=arm64; else ARCH=x64; fi && \
     curl -fSL "https://downloads.cursor.com/lab/${CURSOR_VERSION}/linux/${ARCH}/agent-cli-package.tar.gz" \
@@ -153,7 +207,7 @@ CMD ["openab", "run", "-c", "/etc/openab/config.toml"]
 # Target: gemini
 # =============================================================================
 FROM base-node AS gemini
-ARG GEMINI_CLI_VERSION=0.47.0
+ARG GEMINI_CLI_VERSION=0.66.0
 RUN npm install -g @google/gemini-cli@${GEMINI_CLI_VERSION} --retry 3
 ENV HOME=/home/node
 WORKDIR /home/node
@@ -171,9 +225,12 @@ CMD ["openab", "run", "-c", "/etc/openab/config.toml"]
 # Target: grok
 # =============================================================================
 FROM base-debian AS grok
-ARG GROK_VERSION=0.1.220
-ARG GROK_SHA256_AMD64=98d331d64dfc4fb1dae862475218cccdd195f76839b8361a0678af2fd388364b
-ARG GROK_SHA256_ARM64=3b15efc258f4219d01736acee70c575a8167f970cb4d497a3b0c218440db58ff
+ARG GROK_VERSION=1.0.44
+ARG GROK_SHA256_AMD64=f76431873efc5c8a50892d1e1247eaee23f6664bca385fbd55a06a8e7d3caedc
+ARG GROK_SHA256_ARM64=a31506d73b4454bbf70c3c2821e41a042fa7838058ba1b271b009a926d175239
+# Explicit opt-in for the nightly TLS-only path. Empty SHA values fail closed
+# for every other caller, including release and pre-beta builds.
+ARG ALLOW_UNVERIFIED_NIGHTLY_DOWNLOADS=false
 ARG TARGETPLATFORM
 RUN set -eux; \
     case "${TARGETPLATFORM:-linux/amd64}" in \
@@ -183,7 +240,11 @@ RUN set -eux; \
     esac; \
     curl -fsSL "https://storage.googleapis.com/grok-build-public-artifacts/cli/grok-${GROK_VERSION}-linux-${arch}" \
       -o /tmp/grok && \
-    echo "${sha}  /tmp/grok" | sha256sum -c - && \
+    if [ -n "$sha" ]; then \
+      echo "${sha}  /tmp/grok" | sha256sum -c -; \
+    elif [ "$ALLOW_UNVERIFIED_NIGHTLY_DOWNLOADS" != "true" ]; then \
+      echo "Grok download requires SHA256 unless the nightly-only opt-in is true" >&2; exit 1; \
+    fi && \
     install -m 0755 /tmp/grok /usr/local/bin/grok && \
     rm /tmp/grok
 ENV HOME=/home/agent
@@ -199,45 +260,10 @@ ENTRYPOINT ["tini", "--"]
 CMD ["openab", "run", "-c", "/etc/openab/config.toml"]
 
 # =============================================================================
-# Target: hermes
-# =============================================================================
-FROM python:3.12-slim-trixie AS hermes
-RUN useradd -m -u 1000 agent
-RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl procps ripgrep tini git ffmpeg unzip xz-utils \
-    && rm -rf /var/lib/apt/lists/*
-ARG HERMES_INSTALL_COMMIT=2bd1977d8fad185c9b4be47884f7e87f1add0ce3
-ARG HERMES_INSTALL_SHA256=dbd9d555ed4ac67bd1fc71ba6a39b410cf2af0ebcfd8f4889e086af78c9ddcaa
-RUN curl -fsSL "https://raw.githubusercontent.com/NousResearch/hermes-agent/${HERMES_INSTALL_COMMIT}/scripts/install.sh" \
-      -o /tmp/install-hermes.sh && \
-    echo "${HERMES_INSTALL_SHA256}  /tmp/install-hermes.sh" | sha256sum -c - && \
-    HERMES_HOME=/home/agent/.hermes bash /tmp/install-hermes.sh && \
-    rm /tmp/install-hermes.sh && \
-    (test -d /root/.local/share/uv && chmod -R a+rX /root/.local/share/uv && chmod a+rx /root /root/.local /root/.local/share || true) && \
-    ln -sf /usr/local/lib/hermes-agent/venv/bin/hermes-acp /usr/local/bin/hermes-acp
-RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
-      -o /usr/share/keyrings/githubcli-archive-keyring.gpg && \
-    echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
-      > /etc/apt/sources.list.d/github-cli.list && \
-    apt-get update && apt-get install -y --no-install-recommends gh && \
-    rm -rf /var/lib/apt/lists/*
-ENV HOME=/home/agent
-WORKDIR /home/agent
-COPY --from=bins --chown=agent:agent /openab /usr/local/bin/openab
-RUN chown -R agent:agent /home/agent
-USER agent
-HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
-  CMD pgrep -x openab || exit 1
-ENV OPENAB_AGENT_COMMAND="hermes-acp"
-ENV OPENAB_AGENT_AUTH_COMMAND="hermes auth add"
-ENTRYPOINT ["tini", "--"]
-CMD ["openab", "run", "-c", "/etc/openab/config.toml"]
-
-# =============================================================================
 # Target: mimocode
 # =============================================================================
 FROM base-node AS mimocode
-ARG MIMOCODE_VERSION=0.1.1
+ARG MIMOCODE_VERSION=0.1.17
 RUN npm install -g @mimo-ai/cli@${MIMOCODE_VERSION} --retry 3
 ENV HOME=/home/node
 WORKDIR /home/node
@@ -255,7 +281,7 @@ CMD ["openab", "run", "-c", "/etc/openab/config.toml"]
 # Target: opencode
 # =============================================================================
 FROM base-node AS opencode
-ARG OPENCODE_VERSION=1.17.9
+ARG OPENCODE_VERSION=1.19.5
 RUN npm install -g opencode-ai@${OPENCODE_VERSION} --retry 3
 ENV HOME=/home/node
 WORKDIR /home/node
@@ -273,9 +299,9 @@ CMD ["openab", "run", "-c", "/etc/openab/config.toml"]
 # Target: devin
 # =============================================================================
 FROM base-debian AS devin
-ARG DEVIN_VERSION=2026.8.18
-ARG DEVIN_SHA256_AMD64=dd4bba20593086bf708474792c11ab0c9428be5b2419ff5c182ec5f1099a0661
-ARG DEVIN_SHA256_ARM64=127e7a8baf2e09cb0fd23871af989dc9e32e3bfa7f497b1f6560cc52f5bf19c6
+ARG DEVIN_VERSION=3000.14.30821
+ARG DEVIN_SHA256_AMD64=4dc43e3e4388bace60fe2aa8010cbb399402e724892d7175845b1cdef00e7ddb
+ARG DEVIN_SHA256_ARM64=3deb8af6b026060e975ed371936e139818020e5dc5abbcba07cde039f473a5a5
 ARG TARGETPLATFORM
 RUN set -eux; \
     case "${TARGETPLATFORM:-linux/amd64}" in \
@@ -305,27 +331,43 @@ CMD ["openab", "run", "-c", "/etc/openab/config.toml"]
 # Target: antigravity
 # =============================================================================
 FROM base-debian AS antigravity
-ENV AGY_VERSION=1.0.10
+# One overridable pin drives the download and all persisted image metadata.
+ARG AGY_VERSION=1.6.0
+ENV AGY_VERSION="${AGY_VERSION}"
+LABEL dev.openab.agy.version="${AGY_VERSION}"
+ARG AGY_SHA256_AMD64=fa87f972d284c69cc2dad2ed3f080c7a3ef2293ab49798ac6f338acd7db8b4c6
+ARG AGY_SHA256_ARM64=b638ca47e4d6accf481455061cd8108daea8b89ac92f76594aa06ded6a3b4ae8
+# Explicit opt-in for the nightly TLS-only path. Empty SHA values fail closed
+# for every other caller, including release and pre-beta builds.
+ARG ALLOW_UNVERIFIED_NIGHTLY_DOWNLOADS=false
 RUN ARCH=$(dpkg --print-architecture) && \
     case "$ARCH" in \
-      amd64) ASSET="agy_cli_linux_x64.tar.gz" ;; \
-      arm64) ASSET="agy_cli_linux_arm64.tar.gz" ;; \
+      amd64) ASSET="agy_cli_linux_x64.tar.gz"; sha="${AGY_SHA256_AMD64}" ;; \
+      arm64) ASSET="agy_cli_linux_arm64.tar.gz"; sha="${AGY_SHA256_ARM64}" ;; \
       *) echo "unsupported arch: $ARCH" && exit 1 ;; \
     esac && \
     curl -fsSL "https://github.com/google-antigravity/antigravity-cli/releases/download/${AGY_VERSION}/${ASSET}" \
-      | tar -xz -C /usr/local/bin && \
+      -o /tmp/agy.tar.gz && \
+    if [ -n "$sha" ]; then \
+      echo "${sha}  /tmp/agy.tar.gz" | sha256sum -c -; \
+    elif [ "$ALLOW_UNVERIFIED_NIGHTLY_DOWNLOADS" != "true" ]; then \
+      echo "Antigravity download requires SHA256 unless the nightly-only opt-in is true" >&2; exit 1; \
+    fi && \
+    tar -xzf /tmp/agy.tar.gz -C /usr/local/bin && \
+    rm /tmp/agy.tar.gz && \
     mv /usr/local/bin/antigravity /usr/local/bin/agy && \
     chmod +x /usr/local/bin/agy
 ENV HOME=/home/agent
 WORKDIR /home/agent
 COPY --from=bins --chown=agent:agent /openab /usr/local/bin/openab
-COPY --from=bins --chown=agent:agent /agy-acp /usr/local/bin/agy-acp
 RUN mkdir -p /home/agent/.agy && chown -R agent:agent /home/agent
 USER agent
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
   CMD pgrep -x openab || exit 1
-ENV OPENAB_AGENT_COMMAND="agy-acp"
-ENV OPENAB_AGENT_AUTH_COMMAND="agy auth"
+ARG AGY_AGENT_COMMAND="agy acp"
+ARG AGY_AGENT_AUTH_COMMAND="agy acp --login"
+ENV OPENAB_AGENT_COMMAND="${AGY_AGENT_COMMAND}"
+ENV OPENAB_AGENT_AUTH_COMMAND="${AGY_AGENT_AUTH_COMMAND}"
 ENTRYPOINT ["tini", "--"]
 CMD ["openab", "run", "-c", "/etc/openab/config.toml"]
 
@@ -333,7 +375,7 @@ CMD ["openab", "run", "-c", "/etc/openab/config.toml"]
 # Target: pi
 # =============================================================================
 FROM base-node AS pi
-ARG PI_ACP_VERSION=0.0.31
+ARG PI_ACP_VERSION=0.0.34
 ARG PI_CODING_AGENT_VERSION=0.79.9
 RUN npm install -g pi-acp@${PI_ACP_VERSION} @earendil-works/pi-coding-agent@${PI_CODING_AGENT_VERSION} --retry 3
 ENV HOME=/home/node

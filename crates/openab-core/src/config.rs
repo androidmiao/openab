@@ -65,9 +65,75 @@ impl<'de> Deserialize<'de> for AllowBots {
     }
 }
 
+/// `[mcp]` — enables the in-process OAB MCP Facade: a loopback Streamable
+/// HTTP MCP server exposing `search_capabilities` / `execute_capability`
+/// over the shared MCP runtime (`openab-mcp` crate). Any coding CLI on the
+/// same host connects to `http://<listen>/mcp`. Provider connections stay in
+/// `~/.openab/agent/mcp.json` (the facade has no provider config here —
+/// single source of truth, ADR §6.3 / Alternative E).
+/// **Strict.** An unknown key here is a hard startup failure, not a warning — a mistyped `listen`
+/// or `tunnel_timeout_seconds` should stop startup, not be silently ignored into its default.
+///
+/// **The operator allowlist this attribute used to guard was removed on 2026-07-31 (D-29),
+/// reversing D-20's fail-closed default.** `[[mcp.acp_servers]]` is gone: admission for
+/// client-declared `type:acp` servers is now the `/acp` transport auth alone
+/// (`OPENAB_ACP_AUTH_KEY`, or loopback + `OPENAB_ACP_ALLOWED_ORIGINS`), because the extension
+/// already authenticates to reach the tunnel and a second operator allowlist duplicated that
+/// intent. `deny_unknown_fields` keeps a sharper edge for it: a config still carrying an
+/// `[[mcp.acp_servers]]` block HARD-FAILS to parse rather than ignoring it — intended, so a stale
+/// allowlist announces itself instead of looking effective.
 #[derive(Debug, Clone, Deserialize)]
-pub struct AgentCoreConfig {
-    /// AgentCore Runtime ARN (required)
+#[serde(deny_unknown_fields)]
+pub struct McpFacadeConfig {
+    /// Loopback listen address. Non-loopback addresses are refused at
+    /// startup — the endpoint has no authentication layer, so the host
+    /// boundary is the trust boundary.
+    #[serde(default = "default_mcp_listen")]
+    pub listen: String,
+    /// How long a single request tunnelled to a client-declared `type:acp` server may run
+    /// before openab gives up on it, in seconds.
+    ///
+    /// Enforced server-side because on this tunnel OPENAB is the requester and the peer is a
+    /// browser extension we neither ship nor control, so there is nobody else to bound it.
+    /// The default sits STRICTLY beneath the ACP per-chunk idle timeout in `handle_session_prompt`
+    /// (`ACP_PROMPT_IDLE_TIMEOUT_SECS`, 180s), and the margin is the point. Referenced by name, not
+    /// by line: the same claim was written as a line number twice and was wrong both times, because
+    /// every edit above it moves the target. Setting the two equal makes which one fires
+    /// first undecidable at the boundary, and they do different things: only when this one wins
+    /// does the peer receive `mcp/cancel` and the caller see a timeout error. If the idle timeout
+    /// wins the turn simply ends, which leaves exactly the stranded work on the extension that
+    /// cancellation exists to prevent.
+    ///
+    /// **180s is therefore the effective ceiling.** A larger value here is not an error and is not
+    /// clamped, but it cannot take effect: the idle timeout is not operator-configurable, so the turn
+    /// ends there first and this setting stops mattering. Startup warns when it is set that high
+    /// rather than letting the number look effective.
+    ///
+    /// The check lives in the gateway, beside the constant, as
+    /// `warn_if_tunnel_timeout_is_ineffective`; the binary only hands it this value. That keeps the
+    /// ceiling and the comparison in one place, so changing it — or making it configurable — is a
+    /// single edit. It does not remove coupling: this crate cannot see the constant, since
+    /// `openab-gateway` does not depend on `openab-core`, and the gateway never sees this value. The
+    /// binary is the only place both are visible, and it already depends on the gateway. Moving the
+    /// constant into this crate would ADD a dependency edge to save nothing. Earlier wording said to "raise both, in that
+    /// order" — there is no second knob to raise, so that instruction could not be followed.
+    #[serde(default = "default_tunnel_timeout_seconds")]
+    pub tunnel_timeout_seconds: u64,
+}
+
+/// Public so the binary can use the same value instead of repeating the literal. A private
+/// default plus an `unwrap_or(180)` at the call site is two records of one fact, and the one in
+/// the binary would silently keep the old number the day this changes.
+pub fn default_tunnel_timeout_seconds() -> u64 {
+    170
+}
+
+fn default_mcp_listen() -> String {
+    "127.0.0.1:8848".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AgentCoreConfig {    /// AgentCore Runtime ARN (required)
     pub runtime_arn: String,
     /// ACP agent command to run in the PTY shell (default: kiro-cli acp --trust-all-tools)
     #[serde(default = "default_agentcore_shell_command")]
@@ -124,13 +190,60 @@ fn default_agentcore_cancel_strategy() -> AgentCoreCancelStrategy {
     AgentCoreCancelStrategy::Stop
 }
 
+/// Configuration for the S3/R2-compatible object store used to upload
+/// file attachments and return presigned GET URLs.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg(feature = "filestore")]
+pub struct FilestoreConfig {
+    /// S3 bucket name.
+    pub bucket: String,
+    /// AWS region (e.g. "us-west-2").
+    pub region: String,
+    /// Optional custom endpoint URL (for Cloudflare R2 or MinIO).
+    pub endpoint: Option<String>,
+    /// Object key prefix. Default: "incoming/".
+    #[serde(default = "default_filestore_prefix")]
+    pub prefix: String,
+    /// Presigned URL TTL in seconds. Default: 3600 (1 hour).
+    #[serde(default = "default_filestore_presigned_ttl")]
+    pub presigned_ttl: u64,
+    /// Maximum file size in MB for filestore uploads. Default: 250 MB.
+    /// Cannot exceed 500 MB.
+    #[serde(default = "default_filestore_max_file_size_mb")]
+    pub max_file_size_mb: u64,
+    /// Optional access key ID (falls back to AWS provider chain if unset).
+    pub access_key_id: Option<String>,
+    /// Optional secret access key (falls back to AWS provider chain if unset).
+    pub secret_access_key: Option<String>,
+}
+
+#[cfg(feature = "filestore")]
+fn default_filestore_prefix() -> String {
+    "incoming/".to_string()
+}
+
+#[cfg(feature = "filestore")]
+fn default_filestore_presigned_ttl() -> u64 {
+    3600
+}
+
+#[cfg(feature = "filestore")]
+fn default_filestore_max_file_size_mb() -> u64 {
+    250
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Config {
     pub discord: Option<DiscordConfig>,
     pub slack: Option<SlackConfig>,
     pub gateway: Option<GatewayConfig>,
     pub telegram: Option<TelegramConfig>,
+    pub line: Option<LineConfig>,
+    pub lineworks: Option<LineWorksConfig>,
     pub agentcore: Option<AgentCoreConfig>,
+    /// OAB MCP Facade (`[mcp]` — OAB MCP Adapter ADR §6.2/§6.3). Presence is
+    /// the opt-in signal: absent = no facade, no listener, no new behavior.
+    pub mcp: Option<McpFacadeConfig>,
     #[serde(default)]
     pub agent: AgentConfig,
     #[serde(default)]
@@ -151,6 +264,9 @@ pub struct Config {
     pub secrets: SecretsConfig,
     #[serde(default)]
     pub ambient: AmbientConfig,
+    /// Optional filestore configuration for uploading large text attachments.
+    #[cfg(feature = "filestore")]
+    pub filestore: Option<FilestoreConfig>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -191,7 +307,9 @@ pub struct ExecSecretsConfig {
 
 impl Default for ExecSecretsConfig {
     fn default() -> Self {
-        Self { timeout_seconds: 10 }
+        Self {
+            timeout_seconds: 10,
+        }
     }
 }
 
@@ -209,7 +327,9 @@ pub struct HooksConfig {
 impl HooksConfig {
     /// Returns true if any lifecycle hook (pre_seed, pre_boot, pre_shutdown) is configured.
     pub fn any_configured(&self) -> bool {
-        self.pre_seed.as_ref().is_some_and(|p| !p.sources.is_empty())
+        self.pre_seed
+            .as_ref()
+            .is_some_and(|p| !p.sources.is_empty())
             || self.pre_boot.is_some()
             || self.pre_shutdown.is_some()
     }
@@ -372,6 +492,19 @@ fn default_echo_transcript() -> bool {
     false
 }
 
+/// One exact Discord request shape. Omitted options match omission only.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskGrant {
+    pub coordinator: String,
+    pub guild: String,
+    pub channel: String,
+    pub thread: Option<String>,
+    pub worker: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct DiscordConfig {
     pub bot_token: String,
@@ -398,6 +531,9 @@ pub struct DiscordConfig {
     /// This allows trusted bots to pull this bot into threads regardless of mode.
     #[serde(default)]
     pub trusted_bot_ids: Vec<String>,
+    /// Empty disables task recognition. Execution remains disabled separately.
+    #[serde(default)]
+    pub task_grants: Vec<TaskGrant>,
     #[serde(default)]
     pub allow_user_messages: AllowUsers,
     /// Max consecutive bot turns (without human intervention) before throttling.
@@ -551,7 +687,7 @@ pub struct GatewayConfig {
     #[serde(default)]
     pub trusted_bot_ids: Vec<String>,
     /// Enable streaming (typewriter) mode — requires gateway platform to support message editing.
-    /// Defaults to `false`, so gateway platforms (Telegram / LINE / Google Chat) are **send-once
+    /// Defaults to `false`, so gateway platforms (Telegram / LINE) are **send-once
     /// by default**. By default send-once delivers **only the final answer block** — the text after
     /// the last tool call — dropping inter-tool narration (the shared default send-once trimming in
     /// `AdapterRouter::stream_prompt_blocks`, controlled by the platform-agnostic
@@ -563,6 +699,11 @@ pub struct GatewayConfig {
     /// Show "…" placeholder at streaming start. Default: true. Set false for platforms using drafts.
     #[serde(default = "default_true")]
     pub streaming_placeholder: bool,
+    /// Whether the connected gateway renders tables natively (e.g. Telegram Rich Messages).
+    /// Default: true (matches Telegram default). Set false if Rich Messages is disabled
+    /// on the gateway daemon to preserve table code-block wrapping.
+    #[serde(default = "default_true")]
+    pub telegram_rich_messages: bool,
     /// Message dispatch mode. Default: per-message.
     #[serde(default)]
     pub message_processing_mode: MessageProcessingMode,
@@ -605,6 +746,19 @@ pub struct TelegramConfig {
     /// Webhook mount path. Env fallback: `TELEGRAM_WEBHOOK_PATH`
     /// (default `/webhook/telegram`).
     pub webhook_path: Option<String>,
+    /// Explicit flag: true = allow all users, false = check `allowed_users`.
+    /// When not set, defaults to `false` (deny-all, per identity-trust-none ADR).
+    /// Set `true` explicitly to allow all users. Env fallback:
+    /// `TELEGRAM_ALLOW_ALL_USERS` (empty string treated as unset).
+    ///
+    /// **Note:** When this resolves to `true`, the `allowed_users` list is
+    /// bypassed entirely — all users are permitted regardless of list contents.
+    pub allow_all_users: Option<bool>,
+    /// Telegram user IDs allowed to interact with the bot. Only checked when
+    /// `allow_all_users` resolves to `false`. Env fallback:
+    /// `TELEGRAM_ALLOWED_USERS` (comma-separated).
+    /// `None` = not set (fall back to env); `Some([])` = explicit empty (deny all).
+    pub allowed_users: Option<Vec<String>>,
 }
 
 /// Fully resolved Telegram settings (config → env → default applied).
@@ -618,6 +772,8 @@ pub struct ResolvedTelegram {
     pub rich_messages: bool,
     pub streaming: Option<bool>,
     pub webhook_path: String,
+    pub allow_all_users: bool,
+    pub allowed_users: Vec<String>,
 }
 
 impl TelegramConfig {
@@ -627,6 +783,15 @@ impl TelegramConfig {
     /// unset env vars, so `bot_token = "${UNSET_VAR}"` correctly falls through
     /// to the `TELEGRAM_BOT_TOKEN` env fallback rather than holding `Some("")`.
     pub fn resolve(&self) -> ResolvedTelegram {
+        let allowed_users: Vec<String> = match &self.allowed_users {
+            Some(list) => list.clone(),
+            None => std::env::var("TELEGRAM_ALLOWED_USERS")
+                .unwrap_or_default()
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        };
         ResolvedTelegram {
             bot_token: self
                 .bot_token
@@ -658,15 +823,23 @@ impl TelegramConfig {
                 .cloned()
                 .or_else(|| std::env::var("TELEGRAM_WEBHOOK_PATH").ok())
                 .unwrap_or_else(|| "/webhook/telegram".into()),
+            allow_all_users: self.allow_all_users.unwrap_or_else(|| {
+                std::env::var("TELEGRAM_ALLOW_ALL_USERS")
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                    .unwrap_or(false)
+            }),
+            allowed_users,
         }
     }
 }
 
-/// `true` when env var == "1" or "true" (case-insensitive); default `false`.
-/// Matches the legacy `TELEGRAM_TRUSTED_SOURCE_ONLY` semantics.
+/// `true` when the trimmed env var is "1" or "true" (case-insensitive);
+/// default `false`. Matches the legacy `TELEGRAM_TRUSTED_SOURCE_ONLY` semantics.
 fn env_flag_true_one(key: &str) -> bool {
     std::env::var(key)
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .map(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
         .unwrap_or(false)
 }
 
@@ -678,6 +851,315 @@ fn env_flag_not_false(key: &str) -> bool {
         .unwrap_or(true)
 }
 
+/// First-class `[line]` section — credentials, connection, and L3 identity
+/// trust for the LINE adapter. Config-first invariant (#1375): each field
+/// resolves `[line].field` (with `${}` expansion) → `LINE_*` env var →
+/// default. Mirrors [`TelegramConfig`].
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct LineConfig {
+    /// Channel secret for webhook HMAC-SHA256 signature validation (L1).
+    /// Env fallback: `LINE_CHANNEL_SECRET`.
+    pub channel_secret: Option<String>,
+    /// Channel access token for the Reply/Push Message API and LINE-hosted
+    /// media downloads. Env fallback: `LINE_CHANNEL_ACCESS_TOKEN`.
+    pub channel_access_token: Option<String>,
+    /// Webhook mount path. Env fallback: `LINE_WEBHOOK_PATH`
+    /// (default `/webhook/line`).
+    pub webhook_path: Option<String>,
+    /// Explicit flag: true = allow all users, false = check `allowed_users`.
+    /// When not set, defaults to `false` (deny-all, per identity-trust-none ADR).
+    /// Set `true` explicitly to allow all users. Env fallback:
+    /// `LINE_ALLOW_ALL_USERS` (empty string treated as unset).
+    ///
+    /// **Note:** When this resolves to `true`, the `allowed_users` list is
+    /// bypassed entirely — all users are permitted regardless of list contents.
+    pub allow_all_users: Option<bool>,
+    /// LINE user IDs (`U…`, 33 chars) allowed to interact with the bot. Only
+    /// checked when `allow_all_users` resolves to `false`. Env fallback:
+    /// `LINE_ALLOWED_USERS` (comma-separated).
+    /// `None` = not set (fall back to env); `Some([])` = explicit empty (deny all).
+    pub allowed_users: Option<Vec<String>>,
+}
+
+/// Fully resolved LINE settings (config → env → default applied).
+#[derive(Debug, Clone)]
+pub struct ResolvedLine {
+    pub channel_secret: Option<String>,
+    pub channel_access_token: Option<String>,
+    pub webhook_path: String,
+    pub allow_all_users: bool,
+    pub allowed_users: Vec<String>,
+}
+
+impl LineConfig {
+    /// Resolve every field: config value (if set) → `LINE_*` env → default.
+    /// Same shape as [`TelegramConfig::resolve`]. String fields filter out
+    /// empty strings produced by `${}` expansion of unset env vars, so
+    /// `channel_secret = "${UNSET}"` correctly falls through to the
+    /// `LINE_CHANNEL_SECRET` env fallback rather than holding `Some("")`.
+    pub fn resolve(&self) -> ResolvedLine {
+        let allowed_users: Vec<String> = match &self.allowed_users {
+            Some(list) => list.clone(),
+            None => std::env::var("LINE_ALLOWED_USERS")
+                .unwrap_or_default()
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        };
+        ResolvedLine {
+            channel_secret: self
+                .channel_secret
+                .as_ref()
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .or_else(|| std::env::var("LINE_CHANNEL_SECRET").ok()),
+            channel_access_token: self
+                .channel_access_token
+                .as_ref()
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .or_else(|| std::env::var("LINE_CHANNEL_ACCESS_TOKEN").ok()),
+            webhook_path: self
+                .webhook_path
+                .as_ref()
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .or_else(|| std::env::var("LINE_WEBHOOK_PATH").ok())
+                .unwrap_or_else(|| "/webhook/line".into()),
+            allow_all_users: self.allow_all_users.unwrap_or_else(|| {
+                std::env::var("LINE_ALLOW_ALL_USERS")
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                    .unwrap_or(false)
+            }),
+            allowed_users,
+        }
+    }
+
+    /// Whether any first-class LINE trust configuration exists — a `[line]`
+    /// section or `LINE_ALLOW_ALL_USERS` / `LINE_ALLOWED_USERS` env. Used by
+    /// the binary to decide whether LINE trust still rides on the deprecated
+    /// uniform `GATEWAY_*` seed (and to warn when it does).
+    pub fn env_trust_present() -> bool {
+        std::env::var("LINE_ALLOW_ALL_USERS").is_ok() || std::env::var("LINE_ALLOWED_USERS").is_ok()
+    }
+}
+
+/// First-class `[lineworks]` section — credentials for the LINE WORKS bot
+/// adapter. Config-first invariant (#1375): each field resolves
+/// `[lineworks].field` (with `${}` expansion) → `LINEWORKS_*` env var →
+/// default. The adapter is enabled only when bot id, bot secret, and the
+/// full service-account auth material all resolve to non-empty values.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct LineWorksConfig {
+    /// Bot ID (also cross-checked against the `X-WORKS-BotId` callback
+    /// header). Env fallback: `LINEWORKS_BOT_ID`.
+    pub bot_id: Option<String>,
+    /// Bot Secret for webhook HMAC-SHA256 signature verification (L1).
+    /// Env fallback: `LINEWORKS_BOT_SECRET`.
+    pub bot_secret: Option<String>,
+    /// App Client ID (JWT `iss`). Env fallback: `LINEWORKS_CLIENT_ID`.
+    pub client_id: Option<String>,
+    /// App Client Secret (token request). Env fallback:
+    /// `LINEWORKS_CLIENT_SECRET`.
+    pub client_secret: Option<String>,
+    /// Service account email (JWT `sub`). Env fallback:
+    /// `LINEWORKS_SERVICE_ACCOUNT`.
+    pub service_account: Option<String>,
+    /// RS256 private key PEM (inline). Env fallback: `LINEWORKS_PRIVATE_KEY`.
+    /// Takes precedence over `private_key_file`.
+    pub private_key: Option<String>,
+    /// Path to the RS256 private key PEM downloaded from the Developer
+    /// Console. Env fallback: `LINEWORKS_PRIVATE_KEY_FILE`.
+    pub private_key_file: Option<String>,
+    /// Webhook mount path. Env fallback: `LINEWORKS_WEBHOOK_PATH`
+    /// (default `/webhook/lineworks`).
+    pub webhook_path: Option<String>,
+    /// Require an @-mention of the bot in channel (group) messages; 1:1
+    /// always passes. Env fallback: `LINEWORKS_REQUIRE_MENTION`
+    /// (default `true`).
+    pub require_mention: Option<bool>,
+    /// Bot display name for mention matching. When unset, fetched from
+    /// `GET /bots/{botId}`. Env fallback: `LINEWORKS_BOT_NAME`.
+    pub bot_name: Option<String>,
+    /// Render markdown replies as flexible-template messages (plain-text
+    /// fallback on any failure). Env fallback: `LINEWORKS_RICH_MESSAGES`
+    /// (default `true`).
+    pub rich_messages: Option<bool>,
+    /// Receipt acknowledgement message sent when a user message is accepted
+    /// (LINE WORKS has no reaction/typing APIs). Unset/empty = disabled.
+    /// Env fallback: `LINEWORKS_ACK_MESSAGE`.
+    pub ack_message: Option<String>,
+    /// Explicit flag: true = allow all users, false = check `allowed_users`.
+    /// When not set, defaults to `false` (deny-all, per identity-trust-none
+    /// ADR). Env fallback: `LINEWORKS_ALLOW_ALL_USERS` (empty string = unset).
+    pub allow_all_users: Option<bool>,
+    /// LINE WORKS userIds (UUIDs, as carried in callback events) allowed to
+    /// interact. Only checked when `allow_all_users` resolves to `false`.
+    /// Env fallback: `LINEWORKS_ALLOWED_USERS` (comma-separated).
+    pub allowed_users: Option<Vec<String>>,
+}
+
+/// Fully resolved LINE WORKS settings (config → env → default applied).
+#[derive(Debug, Clone)]
+pub struct ResolvedLineWorks {
+    pub bot_id: Option<String>,
+    pub bot_secret: Option<String>,
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub service_account: Option<String>,
+    pub private_key: Option<String>,
+    pub private_key_file: Option<String>,
+    pub webhook_path: String,
+    pub require_mention: bool,
+    pub bot_name: Option<String>,
+    pub rich_messages: bool,
+    pub ack_message: Option<String>,
+}
+
+impl ResolvedLineWorks {
+    /// The single activation validator: true only when every credential the
+    /// adapter constructor requires is present and non-empty (bot id/secret,
+    /// OAuth client pair, service account, and a private key — inline or
+    /// file path). Startup preflight, cron platform registration, and
+    /// adapter construction must all agree on this definition.
+    pub fn is_complete(&self) -> bool {
+        self.bot_id.is_some()
+            && self.bot_secret.is_some()
+            && self.client_id.is_some()
+            && self.client_secret.is_some()
+            && self.service_account.is_some()
+            && (self.private_key.is_some()
+                || self
+                    .private_key_file
+                    .as_deref()
+                    .is_some_and(|p| std::fs::read(p).is_ok()))
+    }
+}
+
+impl LineWorksConfig {
+    /// Resolve every field: config value (if set) → `LINEWORKS_*` env →
+    /// default. Same shape as [`LineConfig::resolve`]; empty strings — from
+    /// `${}` expansion of unset vars OR from empty env values — are treated
+    /// as unset on both layers, so activation checks and adapter
+    /// construction agree on what "configured" means.
+    pub fn resolve(&self) -> ResolvedLineWorks {
+        let field = |v: &Option<String>, env: &str| {
+            v.as_ref()
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .or_else(|| std::env::var(env).ok().filter(|s| !s.is_empty()))
+        };
+        ResolvedLineWorks {
+            bot_id: field(&self.bot_id, "LINEWORKS_BOT_ID"),
+            bot_secret: field(&self.bot_secret, "LINEWORKS_BOT_SECRET"),
+            client_id: field(&self.client_id, "LINEWORKS_CLIENT_ID"),
+            client_secret: field(&self.client_secret, "LINEWORKS_CLIENT_SECRET"),
+            service_account: field(&self.service_account, "LINEWORKS_SERVICE_ACCOUNT"),
+            private_key: field(&self.private_key, "LINEWORKS_PRIVATE_KEY"),
+            private_key_file: field(&self.private_key_file, "LINEWORKS_PRIVATE_KEY_FILE"),
+            webhook_path: field(&self.webhook_path, "LINEWORKS_WEBHOOK_PATH")
+                .unwrap_or_else(|| "/webhook/lineworks".into()),
+            require_mention: self.require_mention.unwrap_or_else(|| {
+                std::env::var("LINEWORKS_REQUIRE_MENTION")
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                    .unwrap_or(true)
+            }),
+            bot_name: field(&self.bot_name, "LINEWORKS_BOT_NAME"),
+            rich_messages: self.rich_messages.unwrap_or_else(|| {
+                std::env::var("LINEWORKS_RICH_MESSAGES")
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                    .unwrap_or(true)
+            }),
+            ack_message: field(&self.ack_message, "LINEWORKS_ACK_MESSAGE"),
+        }
+    }
+
+    /// Trust-fields view for the shared registry override path, preserving
+    /// the semantics the section had as a [`PlatformTrustConfig`].
+    pub fn trust_config(&self) -> PlatformTrustConfig {
+        PlatformTrustConfig {
+            allow_all_users: self.allow_all_users,
+            allowed_users: self.allowed_users.clone(),
+        }
+    }
+}
+
+/// Shared trust-fields view (L3 identity, identity-trust-none ADR) returned
+/// by the platform sections' `trust_config()` for the registry override path.
+/// All platform sections have graduated to dedicated structs (#1375); this
+/// type remains as the common denominator the binary's
+/// `platform_trust_override` consumes. Resolution order per field:
+/// `[section].field` → `{PREFIX}_*` env var → deny-all default.
+/// Platforms that later
+/// need extra trust fields (e.g. `trusted_bot_ids`) graduate to their own
+/// struct, as LINE will for group policy.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct PlatformTrustConfig {
+    /// Explicit flag: true = allow all users, false = check `allowed_users`.
+    /// When not set, defaults to `false` (deny-all, per identity-trust-none ADR).
+    /// Env fallback: `{PREFIX}_ALLOW_ALL_USERS` (empty string treated as unset).
+    ///
+    /// **Note:** When this resolves to `true`, the `allowed_users` list is
+    /// bypassed entirely — all users are permitted regardless of list contents.
+    pub allow_all_users: Option<bool>,
+    /// Platform user IDs allowed to interact with the bot. Only checked when
+    /// `allow_all_users` resolves to `false`. Env fallback:
+    /// `{PREFIX}_ALLOWED_USERS` (comma-separated).
+    /// `None` = not set (fall back to env); `Some([])` = explicit empty (deny all).
+    pub allowed_users: Option<Vec<String>>,
+}
+
+/// Fully resolved platform trust settings (config → env → default applied).
+#[derive(Debug, Clone)]
+pub struct ResolvedPlatformTrust {
+    pub allow_all_users: bool,
+    pub allowed_users: Vec<String>,
+}
+
+impl PlatformTrustConfig {
+    /// Resolve both fields against `{prefix}_ALLOW_ALL_USERS` /
+    /// `{prefix}_ALLOWED_USERS` env fallbacks (e.g. prefix `"LINEWORKS"`).
+    pub fn resolve_with_env(&self, prefix: &str) -> ResolvedPlatformTrust {
+        let allowed_users: Vec<String> = match &self.allowed_users {
+            Some(list) => list.clone(),
+            None => std::env::var(format!("{prefix}_ALLOWED_USERS"))
+                .unwrap_or_default()
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        };
+        ResolvedPlatformTrust {
+            allow_all_users: self.allow_all_users.unwrap_or_else(|| {
+                std::env::var(format!("{prefix}_ALLOW_ALL_USERS"))
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                    .unwrap_or(false)
+            }),
+            allowed_users,
+        }
+    }
+
+    /// Whether first-class trust env vars exist for `prefix` — used by the
+    /// binary to decide whether the platform's trust still rides on the
+    /// deprecated uniform `GATEWAY_*` seed (and to warn when it does).
+    pub fn env_trust_present(prefix: &str) -> bool {
+        std::env::var(format!("{prefix}_ALLOW_ALL_USERS")).is_ok()
+            || std::env::var(format!("{prefix}_ALLOWED_USERS")).is_ok()
+    }
+}
+
 /// Raw intermediate struct for serde — uses `Option` to detect explicit fields.
 #[derive(Debug, Deserialize)]
 #[serde(default)]
@@ -687,6 +1169,7 @@ struct AgentConfigRaw {
     working_dir: String,
     env: HashMap<String, String>,
     inherit_env: Vec<String>,
+    session_new_meta: Option<serde_json::Value>,
 }
 
 impl Default for AgentConfigRaw {
@@ -697,6 +1180,7 @@ impl Default for AgentConfigRaw {
             working_dir: default_working_dir(),
             env: HashMap::new(),
             inherit_env: Vec::new(),
+            session_new_meta: None,
         }
     }
 }
@@ -710,6 +1194,18 @@ pub struct AgentConfig {
     pub inherit_env: Vec<String>,
     /// Whether the command was explicitly set in config (vs defaulted from env/fallback).
     pub command_explicit: bool,
+    /// Optional `_meta` object sent verbatim in every `session/new` request.
+    /// Default: none (nothing is added to the request). Example for kiro-cli v3:
+    /// `{ kiro = { settings = { workflows = { enabled = true } } } }`.
+    pub session_new_meta: Option<serde_json::Value>,
+}
+
+/// True when `meta` (the `[agent].session_new_meta` table) switches on Kiro
+/// workflows (`kiro.settings.workflows.enabled = true`).
+pub fn meta_enables_workflows(meta: Option<&serde_json::Value>) -> bool {
+    meta.and_then(|m| m.pointer("/kiro/settings/workflows/enabled"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
 }
 
 impl Default for AgentConfig {
@@ -721,6 +1217,7 @@ impl Default for AgentConfig {
             env: HashMap::new(),
             inherit_env: Vec::new(),
             command_explicit: false,
+            session_new_meta: None,
         }
     }
 }
@@ -736,10 +1233,17 @@ impl<'de> serde::Deserialize<'de> for AgentConfig {
         // If command was explicitly set but args was not, default args to []
         // to avoid leaking env-var args into a custom command.
         let args = match (cmd_explicit, raw.args) {
-            (_, Some(args)) => args,           // args explicitly set → use them
-            (true, None) => Vec::new(),        // command set, args omitted → empty
+            (_, Some(args)) => args,               // args explicitly set → use them
+            (true, None) => Vec::new(),            // command set, args omitted → empty
             (false, None) => default_agent_args(), // neither set → env var
         };
+        if let Some(meta) = &raw.session_new_meta {
+            if !meta.is_object() {
+                return Err(serde::de::Error::custom(
+                    "[agent].session_new_meta must be a table",
+                ));
+            }
+        }
         Ok(AgentConfig {
             command,
             args,
@@ -747,6 +1251,7 @@ impl<'de> serde::Deserialize<'de> for AgentConfig {
             env: raw.env,
             inherit_env: raw.inherit_env,
             command_explicit: cmd_explicit,
+            session_new_meta: raw.session_new_meta,
         })
     }
 }
@@ -771,6 +1276,38 @@ pub struct PoolConfig {
     /// more wakeups while the agent is streaming normally.
     #[serde(default = "default_liveness_check_secs")]
     pub liveness_check_secs: u64,
+    /// Grace period after `prompt_hard_timeout_secs` before a session stuck
+    /// with its connection mutex held is force-evicted from the pool.
+    #[serde(default = "default_hung_grace_secs")]
+    pub hung_grace_secs: u64,
+    /// Config options to set automatically after session creation.
+    /// Keys are config option IDs (e.g. "mode", "model"), values are the
+    /// desired values (e.g. "bypass", "swe-1-6").
+    /// Sent via `session/set_config_option` after each `session/new`.
+    #[serde(default)]
+    pub default_config_options: HashMap<String, String>,
+    /// When true, `default_config_options` entries are verified: after each
+    /// `session/set_config_option` the returned `currentValue` must equal the
+    /// requested value (or be the value behind a matching option name), else
+    /// session creation fails. Default false (legacy: mismatches are ignored).
+    #[serde(default)]
+    pub strict_default_config_options: bool,
+    /// Seconds without agent output after which late workflow output is
+    /// flushed to the thread (only with `[agent].session_new_meta` enabling
+    /// Kiro workflows). Must be > 0 when `workflow_tail_max_secs` > 0.
+    #[serde(default = "default_workflow_tail_quiet_secs")]
+    pub workflow_tail_quiet_secs: u64,
+    /// Hard cap (seconds, from the prompt response) on how long openab keeps
+    /// relaying late workflow output. 0 disables the relay.
+    #[serde(default = "default_workflow_tail_max_secs")]
+    pub workflow_tail_max_secs: u64,
+}
+
+fn default_workflow_tail_quiet_secs() -> u64 {
+    20
+}
+fn default_workflow_tail_max_secs() -> u64 {
+    900
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -949,6 +1486,9 @@ pub(crate) fn default_prompt_hard_timeout_secs() -> u64 {
 pub(crate) fn default_liveness_check_secs() -> u64 {
     30
 }
+pub(crate) fn default_hung_grace_secs() -> u64 {
+    120
+}
 fn default_true() -> bool {
     true
 }
@@ -998,6 +1538,11 @@ impl Default for PoolConfig {
             session_ttl_hours: default_ttl_hours(),
             prompt_hard_timeout_secs: default_prompt_hard_timeout_secs(),
             liveness_check_secs: default_liveness_check_secs(),
+            hung_grace_secs: default_hung_grace_secs(),
+            default_config_options: HashMap::new(),
+            strict_default_config_options: false,
+            workflow_tail_quiet_secs: default_workflow_tail_quiet_secs(),
+            workflow_tail_max_secs: default_workflow_tail_max_secs(),
         }
     }
 }
@@ -1121,9 +1666,9 @@ pub fn parse_s3_uri(uri: &str) -> anyhow::Result<(String, String)> {
     let rest = uri
         .strip_prefix("s3://")
         .ok_or_else(|| anyhow::anyhow!("invalid s3:// URI '{uri}' — must start with s3://"))?;
-    let (bucket, key) = rest
-        .split_once('/')
-        .ok_or_else(|| anyhow::anyhow!("invalid s3:// URI '{uri}' — expected s3://<bucket>/<key>"))?;
+    let (bucket, key) = rest.split_once('/').ok_or_else(|| {
+        anyhow::anyhow!("invalid s3:// URI '{uri}' — expected s3://<bucket>/<key>")
+    })?;
     if bucket.is_empty() || key.is_empty() {
         anyhow::bail!("invalid s3:// URI '{uri}' — bucket and key must both be non-empty");
     }
@@ -1311,9 +1856,15 @@ fn parse_config_inner(expanded: &str, source: &str) -> anyhow::Result<Config> {
                 env: config.agent.env.clone(),
                 inherit_env: config.agent.inherit_env.clone(),
                 command_explicit: true, // synthesized counts as explicit
+                session_new_meta: config.agent.session_new_meta.clone(),
             };
         }
     }
+
+    anyhow::ensure!(
+        config.pool.workflow_tail_max_secs == 0 || config.pool.workflow_tail_quiet_secs > 0,
+        "pool.workflow_tail_quiet_secs must be > 0 when pool.workflow_tail_max_secs > 0"
+    );
 
     // Validate max_buffered_messages > 0 (tokio::sync::mpsc::channel panics on 0)
     // and max_batch_tokens > 0 (otherwise the consumer's token-cap check forces every
@@ -1505,6 +2056,137 @@ fn default_ambient_context_flushes() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const DISCORD_STUB: &str = "[discord]\nbot_token = \"x\"\n";
+
+    #[test]
+    fn session_new_meta_defaults_to_none() {
+        let cfg = parse_config_str(DISCORD_STUB, "test").unwrap();
+        assert!(cfg.agent.session_new_meta.is_none());
+        assert!(!meta_enables_workflows(cfg.agent.session_new_meta.as_ref()));
+    }
+
+    #[test]
+    fn session_new_meta_table_parses() {
+        let toml_str = format!(
+            "{DISCORD_STUB}[agent]\ncommand = \"kiro-cli\"\n\
+             session_new_meta = {{ kiro = {{ settings = {{ workflows = {{ enabled = true }} }} }} }}\n"
+        );
+        let cfg = parse_config_str(&toml_str, "test").unwrap();
+        assert_eq!(
+            cfg.agent.session_new_meta,
+            Some(serde_json::json!({"kiro": {"settings": {"workflows": {"enabled": true}}}}))
+        );
+        assert!(meta_enables_workflows(cfg.agent.session_new_meta.as_ref()));
+    }
+
+    #[test]
+    fn session_new_meta_must_be_a_table() {
+        let toml_str = format!("{DISCORD_STUB}[agent]\nsession_new_meta = \"x\"\n");
+        let err = parse_config_str(&toml_str, "test").unwrap_err();
+        assert!(format!("{err:#}").contains("session_new_meta must be a table"));
+    }
+
+    #[test]
+    fn meta_enables_workflows_requires_boolean_true() {
+        use serde_json::json;
+        assert!(meta_enables_workflows(Some(
+            &json!({"kiro": {"settings": {"workflows": {"enabled": true}}}})
+        )));
+        assert!(!meta_enables_workflows(Some(
+            &json!({"kiro": {"settings": {"workflows": {"enabled": false}}}})
+        )));
+        assert!(!meta_enables_workflows(Some(
+            &json!({"kiro": {"settings": {"workflows": {"enabled": "true"}}}})
+        )));
+        assert!(!meta_enables_workflows(Some(&json!({"other": 1}))));
+        assert!(!meta_enables_workflows(None));
+    }
+
+    #[test]
+    fn pool_workflow_and_strict_defaults() {
+        let cfg = parse_config_str(DISCORD_STUB, "test").unwrap();
+        assert!(!cfg.pool.strict_default_config_options);
+        assert_eq!(cfg.pool.workflow_tail_quiet_secs, 20);
+        assert_eq!(cfg.pool.workflow_tail_max_secs, 900);
+        let toml_str = format!(
+            "{DISCORD_STUB}[pool]\nstrict_default_config_options = true\n\
+             workflow_tail_quiet_secs = 5\nworkflow_tail_max_secs = 60\n"
+        );
+        let cfg = parse_config_str(&toml_str, "test").unwrap();
+        assert!(cfg.pool.strict_default_config_options);
+        assert_eq!(cfg.pool.workflow_tail_quiet_secs, 5);
+        assert_eq!(cfg.pool.workflow_tail_max_secs, 60);
+    }
+
+    #[test]
+    fn workflow_tail_quiet_zero_is_rejected_unless_tail_disabled() {
+        let bad = format!("{DISCORD_STUB}[pool]\nworkflow_tail_quiet_secs = 0\n");
+        assert!(parse_config_str(&bad, "test").is_err());
+        let ok = format!(
+            "{DISCORD_STUB}[pool]\nworkflow_tail_quiet_secs = 0\nworkflow_tail_max_secs = 0\n"
+        );
+        assert!(parse_config_str(&ok, "test").is_ok());
+    }
+
+    #[test]
+    fn mcp_facade_absent_by_default() {
+        // Backward compat: no [mcp] section → no facade, no listener.
+        let cfg = parse_config_str("[discord]\nbot_token = \"x\"\n", "test").unwrap();
+        assert!(cfg.mcp.is_none());
+    }
+
+    #[test]
+    fn mcp_facade_presence_enables_with_default_listen() {
+        let cfg = parse_config_str("[discord]\nbot_token = \"x\"\n[mcp]\n", "test").unwrap();
+        let mcp = cfg.mcp.expect("[mcp] presence is the opt-in signal");
+        assert_eq!(mcp.listen, "127.0.0.1:8848");
+    }
+
+    /// The operator allowlist was removed on 2026-07-31 (D-29), reversing D-20. `[[mcp.acp_servers]]`
+    /// is no longer a field on `McpFacadeConfig`, and `deny_unknown_fields` turns a leftover block
+    /// from a silent no-op into a hard parse failure — a stale allowlist must announce itself rather
+    /// than look effective. This replaces the pair of tests that pinned the allowlist's
+    /// mistyped-vs-correct spellings: there is no correct spelling any more, and the entry-key test
+    /// went with the `AcpServerPolicy` struct it exercised.
+    #[test]
+    fn an_acp_servers_block_is_now_refused_because_the_allowlist_was_removed() {
+        let err = parse_config_str(
+            "[discord]\nbot_token = \"x\"\n[mcp]\n[[mcp.acp_servers]]\nname = \"katashiro\"\n\
+             tools = [\"katashiro.read_dom\"]\n",
+            "test",
+        )
+        .expect_err("a leftover allowlist block must fail the parse, not be silently ignored");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("acp_servers"),
+            "the error must name the offending key so the operator can find it, got: {msg}"
+        );
+    }
+
+    /// Positive control for the test above: the `[mcp]` shape that SURVIVES D-29 — `listen` and
+    /// `tunnel_timeout_seconds` only — still parses, so the rejection above is about the removed
+    /// key and not a parser that refuses everything.
+    #[test]
+    fn a_bare_mcp_section_still_parses() {
+        let cfg = parse_config_str(
+            "[discord]\nbot_token = \"x\"\n[mcp]\nlisten = \"127.0.0.1:9000\"\n",
+            "test",
+        )
+        .expect("the surviving [mcp] shape must keep working");
+        let mcp = cfg.mcp.expect("[mcp] present");
+        assert_eq!(mcp.listen, "127.0.0.1:9000");
+    }
+
+    #[test]
+    fn mcp_facade_listen_override() {
+        let cfg = parse_config_str(
+            "[discord]\nbot_token = \"x\"\n[mcp]\nlisten = \"127.0.0.1:9000\"\n",
+            "test",
+        )
+        .unwrap();
+        assert_eq!(cfg.mcp.unwrap().listen, "127.0.0.1:9000");
+    }
     use std::io::Write;
 
     #[test]
@@ -1521,6 +2203,8 @@ mod tests {
             "TELEGRAM_RICH_MESSAGES",
             "TELEGRAM_STREAMING",
             "TELEGRAM_WEBHOOK_PATH",
+            "TELEGRAM_ALLOW_ALL_USERS",
+            "TELEGRAM_ALLOWED_USERS",
         ] {
             std::env::remove_var(k);
         }
@@ -1534,6 +2218,8 @@ mod tests {
             rich_messages: Some(false),
             streaming: Some(true),
             webhook_path: Some("/custom/tg".into()),
+            allow_all_users: None,
+            allowed_users: None,
         };
         let r = cfg.resolve();
         assert_eq!(r.bot_token.as_deref(), Some("cfg-token"));
@@ -1598,7 +2284,7 @@ mod tests {
         std::env::remove_var("TELEGRAM_WEBHOOK_PATH");
 
         let cfg = TelegramConfig {
-            bot_token: Some("".into()),       // simulates ${UNSET_VAR} → ""
+            bot_token: Some("".into()), // simulates ${UNSET_VAR} → ""
             secret_token: Some("".into()),
             webhook_path: Some("".into()),
             ..Default::default()
@@ -1608,6 +2294,86 @@ mod tests {
         assert_eq!(r.secret_token.as_deref(), Some("real-secret"));
         assert_eq!(r.webhook_path, "/webhook/telegram"); // env not set → default
 
+        // --- Scenario 7: allowed_users config wins over env; the separate
+        //     allow_all_users flag resolves independently (config → env →
+        //     auto-detect) and here falls through to the env var since the
+        //     config struct didn't set it explicitly ---
+        std::env::set_var("TELEGRAM_ALLOW_ALL_USERS", "true");
+        std::env::set_var("TELEGRAM_ALLOWED_USERS", "999"); // must be ignored — config list wins
+        let cfg = TelegramConfig {
+            allowed_users: Some(vec!["111".into(), "222".into()]),
+            ..Default::default()
+        };
+        let r = cfg.resolve();
+        assert_eq!(r.allowed_users, vec!["111".to_string(), "222".to_string()]);
+        assert!(r.allow_all_users); // from TELEGRAM_ALLOW_ALL_USERS=true, not auto-detect
+        std::env::remove_var("TELEGRAM_ALLOW_ALL_USERS");
+        std::env::remove_var("TELEGRAM_ALLOWED_USERS");
+
+        // --- Scenario 8: empty list + no explicit flag → allow_all_users
+        //     defaults to false (identity-trust-none: deny-all by default) ---
+        let r = TelegramConfig::default().resolve();
+        assert!(r.allowed_users.is_empty());
+        assert!(!r.allow_all_users);
+
+        // --- Scenario 9: non-empty list + no explicit flag → auto-detects
+        //     false (deny-all-except-list) ---
+        let cfg = TelegramConfig {
+            allowed_users: Some(vec!["176096071".into()]),
+            ..Default::default()
+        };
+        let r = cfg.resolve();
+        assert_eq!(r.allowed_users, vec!["176096071".to_string()]);
+        assert!(!r.allow_all_users);
+
+        // --- Scenario 10: TELEGRAM_ALLOWED_USERS env fallback (comma-separated,
+        //     trimmed) when config list is empty ---
+        std::env::set_var("TELEGRAM_ALLOWED_USERS", " 111 , 222,333 ");
+        let r = TelegramConfig::default().resolve();
+        assert_eq!(
+            r.allowed_users,
+            vec!["111".to_string(), "222".to_string(), "333".to_string()]
+        );
+        assert!(!r.allow_all_users); // default false (deny-all)
+        std::env::remove_var("TELEGRAM_ALLOWED_USERS");
+
+        // --- Scenario 11: explicit allow_all_users = false matches
+        //     the deny-all default (no-op but valid config) ---
+        let cfg = TelegramConfig {
+            allow_all_users: Some(false),
+            ..Default::default()
+        };
+        assert!(!cfg.resolve().allow_all_users);
+
+        // --- Scenario 12: explicit allow_all_users = true opts in to
+        //     allow-all (overrides deny-all default) ---
+        let cfg = TelegramConfig {
+            allow_all_users: Some(true),
+            ..Default::default()
+        };
+        assert!(cfg.resolve().allow_all_users);
+
+        // --- Scenario 13: explicit empty list (Some([])) overrides
+        //     TELEGRAM_ALLOWED_USERS env — config-authoritative even when
+        //     the list is empty (deny all, regardless of env) ---
+        std::env::set_var("TELEGRAM_ALLOWED_USERS", "999,888");
+        let cfg = TelegramConfig {
+            allowed_users: Some(vec![]),
+            ..Default::default()
+        };
+        let r = cfg.resolve();
+        assert!(r.allowed_users.is_empty()); // explicit empty wins over env
+        assert!(!r.allow_all_users);
+        std::env::remove_var("TELEGRAM_ALLOWED_USERS");
+
+        // --- Scenario 14: TELEGRAM_ALLOW_ALL_USERS="" (empty string) must
+        //     resolve to false (deny-all), not true. Empty string is treated
+        //     as unset to avoid accidental fail-open. ---
+        std::env::set_var("TELEGRAM_ALLOW_ALL_USERS", "");
+        let r = TelegramConfig::default().resolve();
+        assert!(!r.allow_all_users); // empty string = unset = deny-all
+        std::env::remove_var("TELEGRAM_ALLOW_ALL_USERS");
+
         // --- Cleanup ---
         for k in [
             "TELEGRAM_BOT_TOKEN",
@@ -1616,6 +2382,8 @@ mod tests {
             "TELEGRAM_RICH_MESSAGES",
             "TELEGRAM_STREAMING",
             "TELEGRAM_WEBHOOK_PATH",
+            "TELEGRAM_ALLOW_ALL_USERS",
+            "TELEGRAM_ALLOWED_USERS",
         ] {
             std::env::remove_var(k);
         }
@@ -1643,6 +2411,249 @@ webhook_path = "/hook/tg"
         assert_eq!(tg.rich_messages, Some(false));
         assert_eq!(tg.streaming, Some(true));
         assert_eq!(tg.webhook_path.as_deref(), Some("/hook/tg"));
+    }
+
+    #[test]
+    fn line_section_parses_from_toml() {
+        let toml_str = r#"
+[discord]
+bot_token = "x"
+
+[line]
+channel_secret = "sec"
+channel_access_token = "tok"
+webhook_path = "/hook/line"
+allow_all_users = false
+allowed_users = ["U1234567890abcdef0123456789abcdef"]
+"#;
+        let cfg = parse_config_str(toml_str, "test").unwrap();
+        let line = cfg.line.expect("line section");
+        assert_eq!(line.channel_secret.as_deref(), Some("sec"));
+        assert_eq!(line.channel_access_token.as_deref(), Some("tok"));
+        assert_eq!(line.webhook_path.as_deref(), Some("/hook/line"));
+        assert_eq!(line.allow_all_users, Some(false));
+        assert_eq!(
+            line.allowed_users.as_deref(),
+            Some(&["U1234567890abcdef0123456789abcdef".to_string()][..])
+        );
+
+        // Absent section → None (trust falls back to legacy GATEWAY_* seed).
+        let cfg = parse_config_str("[discord]\nbot_token = \"x\"\n", "test").unwrap();
+        assert!(cfg.line.is_none());
+    }
+
+    /// All `LINE_*` env scenarios in ONE test — std::env is process-global and
+    /// cargo runs tests in parallel, so splitting these would race (same
+    /// pattern as `telegram_resolve_all_scenarios`).
+    #[test]
+    fn line_resolve_all_scenarios() {
+        // --- Scenario 1: defaults — deny-all per identity-trust-none ADR ---
+        std::env::remove_var("LINE_ALLOW_ALL_USERS");
+        std::env::remove_var("LINE_ALLOWED_USERS");
+        let r = LineConfig::default().resolve();
+        assert!(!r.allow_all_users);
+        assert!(r.allowed_users.is_empty());
+        assert!(!LineConfig::env_trust_present());
+
+        // --- Scenario 2: config wins over env ---
+        std::env::set_var("LINE_ALLOW_ALL_USERS", "true");
+        std::env::set_var("LINE_ALLOWED_USERS", "Uzzz"); // must be ignored — config list wins
+        let cfg = LineConfig {
+            allow_all_users: Some(false),
+            allowed_users: Some(vec!["Uaaa".into(), "Ubbb".into()]),
+            ..Default::default()
+        };
+        let r = cfg.resolve();
+        assert!(!r.allow_all_users);
+        assert_eq!(
+            r.allowed_users,
+            vec!["Uaaa".to_string(), "Ubbb".to_string()]
+        );
+
+        // --- Scenario 3: env fallback when config unset (comma-separated,
+        //     trimmed, empties dropped) ---
+        std::env::set_var("LINE_ALLOWED_USERS", " Uaaa , Ubbb,,Uccc ");
+        let r = LineConfig::default().resolve();
+        assert!(r.allow_all_users); // from LINE_ALLOW_ALL_USERS=true
+        assert_eq!(
+            r.allowed_users,
+            vec!["Uaaa".to_string(), "Ubbb".to_string(), "Uccc".to_string()]
+        );
+        assert!(LineConfig::env_trust_present());
+
+        // --- Scenario 4: empty-string env flag treated as unset → deny-all ---
+        std::env::set_var("LINE_ALLOW_ALL_USERS", "");
+        std::env::remove_var("LINE_ALLOWED_USERS");
+        let r = LineConfig::default().resolve();
+        assert!(!r.allow_all_users);
+
+        // --- Scenario 5: "0"/"false" env values resolve false ---
+        std::env::set_var("LINE_ALLOW_ALL_USERS", "0");
+        assert!(!LineConfig::default().resolve().allow_all_users);
+        std::env::set_var("LINE_ALLOW_ALL_USERS", "false");
+        assert!(!LineConfig::default().resolve().allow_all_users);
+
+        // --- Scenario 6: explicit empty config list = deny-all, ignores env ---
+        std::env::set_var("LINE_ALLOWED_USERS", "Uzzz");
+        let cfg = LineConfig {
+            allow_all_users: None,
+            allowed_users: Some(vec![]),
+            ..Default::default()
+        };
+        let r = cfg.resolve();
+        assert!(r.allowed_users.is_empty());
+
+        // --- Scenario 7 (#1376): credentials/path — config wins over env ---
+        std::env::set_var("LINE_CHANNEL_SECRET", "env-secret");
+        std::env::set_var("LINE_CHANNEL_ACCESS_TOKEN", "env-token");
+        std::env::set_var("LINE_WEBHOOK_PATH", "/hook/env");
+        let cfg = LineConfig {
+            channel_secret: Some("cfg-secret".into()),
+            channel_access_token: Some("cfg-token".into()),
+            webhook_path: Some("/hook/cfg".into()),
+            ..Default::default()
+        };
+        let r = cfg.resolve();
+        assert_eq!(r.channel_secret.as_deref(), Some("cfg-secret"));
+        assert_eq!(r.channel_access_token.as_deref(), Some("cfg-token"));
+        assert_eq!(r.webhook_path, "/hook/cfg");
+
+        // --- Scenario 8 (#1376): empty-string `${}` expansion falls through
+        //     to env; env fallback works when config unset ---
+        let cfg = LineConfig {
+            channel_secret: Some("".into()), // simulates ${UNSET_VAR} → ""
+            ..Default::default()
+        };
+        let r = cfg.resolve();
+        assert_eq!(r.channel_secret.as_deref(), Some("env-secret"));
+        assert_eq!(r.channel_access_token.as_deref(), Some("env-token"));
+        assert_eq!(r.webhook_path, "/hook/env");
+
+        // --- Scenario 9 (#1376): nothing set → defaults ---
+        std::env::remove_var("LINE_CHANNEL_SECRET");
+        std::env::remove_var("LINE_CHANNEL_ACCESS_TOKEN");
+        std::env::remove_var("LINE_WEBHOOK_PATH");
+        let r = LineConfig::default().resolve();
+        assert!(r.channel_secret.is_none());
+        assert!(r.channel_access_token.is_none());
+        assert_eq!(r.webhook_path, "/webhook/line");
+
+        std::env::remove_var("LINE_ALLOW_ALL_USERS");
+        std::env::remove_var("LINE_ALLOWED_USERS");
+    }
+
+    #[test]
+    fn platform_trust_sections_parse_from_toml() {
+        let toml_str = r#"
+[discord]
+bot_token = "x"
+
+[lineworks]
+bot_id = "123"
+allowed_users = ["uuid-a", "uuid-b"]
+"#;
+        let cfg = parse_config_str(toml_str, "test").unwrap();
+        let lw = cfg.lineworks.expect("lineworks section");
+        assert_eq!(lw.bot_id.as_deref(), Some("123"));
+        assert_eq!(lw.allow_all_users, None);
+        assert_eq!(
+            lw.allowed_users.as_deref(),
+            Some(&["uuid-a".to_string(), "uuid-b".to_string()][..])
+        );
+        // trust_config() preserves the section's fields for the shared
+        // registry override path (platform_trust_override, prefix LINEWORKS).
+        let tc = lw.trust_config();
+        assert_eq!(tc.allow_all_users, None);
+        assert_eq!(
+            tc.allowed_users.as_deref(),
+            Some(&["uuid-a".to_string(), "uuid-b".to_string()][..])
+        );
+
+        // Absent sections → None (trust falls back to legacy GATEWAY_* seed).
+        let cfg = parse_config_str("[discord]\nbot_token = \"x\"\n", "test").unwrap();
+        assert!(cfg.lineworks.is_none());
+    }
+
+    /// All `TESTPLAT_*` env scenarios in ONE test — std::env is process-global and
+    /// cargo runs tests in parallel (same pattern as
+    /// `line_resolve_all_scenarios`). The TESTPLAT prefix stands in for all
+    /// `PlatformTrustConfig` users; the prefix is a plain format argument, so
+    #[test]
+    fn platform_trust_resolve_all_scenarios() {
+        // --- Scenario 1: defaults — deny-all per identity-trust-none ADR ---
+        std::env::remove_var("TESTPLAT_ALLOW_ALL_USERS");
+        std::env::remove_var("TESTPLAT_ALLOWED_USERS");
+        let r = PlatformTrustConfig::default().resolve_with_env("TESTPLAT");
+        assert!(!r.allow_all_users);
+        assert!(r.allowed_users.is_empty());
+        assert!(!PlatformTrustConfig::env_trust_present("TESTPLAT"));
+
+        // --- Scenario 2: config wins over env ---
+        std::env::set_var("TESTPLAT_ALLOW_ALL_USERS", "true");
+        std::env::set_var("TESTPLAT_ALLOWED_USERS", "mallory"); // ignored — config list wins
+        let cfg = PlatformTrustConfig {
+            allow_all_users: Some(false),
+            allowed_users: Some(vec!["zhangsan".into()]),
+        };
+        let r = cfg.resolve_with_env("TESTPLAT");
+        assert!(!r.allow_all_users);
+        assert_eq!(r.allowed_users, vec!["zhangsan".to_string()]);
+
+        // --- Scenario 3: env fallback (comma-separated, trimmed, empties dropped) ---
+        std::env::set_var("TESTPLAT_ALLOWED_USERS", " zhangsan , lisi,,wangwu ");
+        let r = PlatformTrustConfig::default().resolve_with_env("TESTPLAT");
+        assert!(r.allow_all_users); // from TESTPLAT_ALLOW_ALL_USERS=true
+        assert_eq!(
+            r.allowed_users,
+            vec![
+                "zhangsan".to_string(),
+                "lisi".to_string(),
+                "wangwu".to_string()
+            ]
+        );
+        assert!(PlatformTrustConfig::env_trust_present("TESTPLAT"));
+
+        // --- Scenario 4: empty-string env flag treated as unset → deny-all ---
+        std::env::set_var("TESTPLAT_ALLOW_ALL_USERS", "");
+        std::env::remove_var("TESTPLAT_ALLOWED_USERS");
+        assert!(
+            !PlatformTrustConfig::default()
+                .resolve_with_env("TESTPLAT")
+                .allow_all_users
+        );
+
+        // --- Scenario 5: "0"/"false" env values resolve false ---
+        std::env::set_var("TESTPLAT_ALLOW_ALL_USERS", "0");
+        assert!(
+            !PlatformTrustConfig::default()
+                .resolve_with_env("TESTPLAT")
+                .allow_all_users
+        );
+        std::env::set_var("TESTPLAT_ALLOW_ALL_USERS", "false");
+        assert!(
+            !PlatformTrustConfig::default()
+                .resolve_with_env("TESTPLAT")
+                .allow_all_users
+        );
+
+        // --- Scenario 6: explicit empty config list = deny-all, ignores env ---
+        std::env::set_var("TESTPLAT_ALLOWED_USERS", "mallory");
+        let cfg = PlatformTrustConfig {
+            allow_all_users: None,
+            allowed_users: Some(vec![]),
+        };
+        assert!(cfg.resolve_with_env("TESTPLAT").allowed_users.is_empty());
+
+        // --- Scenario 7: prefixes are independent — TESTPLAT env must not bleed
+        //     into another prefix ---
+        assert!(!PlatformTrustConfig::env_trust_present("GOOGLE_CHAT"));
+        assert!(PlatformTrustConfig::default()
+            .resolve_with_env("GOOGLE_CHAT")
+            .allowed_users
+            .is_empty());
+
+        std::env::remove_var("TESTPLAT_ALLOW_ALL_USERS");
+        std::env::remove_var("TESTPLAT_ALLOWED_USERS");
     }
 
     #[test]
@@ -2114,10 +3125,9 @@ runtime_arn = "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/my-agent
             assert_eq!(cfg.agent.command, "uv");
         }
         assert!(cfg.agent.args.contains(&"--runtime-arn".to_string()));
-        assert!(cfg
-            .agent
-            .args
-            .contains(&"arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/my-agent".to_string()));
+        assert!(cfg.agent.args.contains(
+            &"arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/my-agent".to_string()
+        ));
     }
 
     #[test]
@@ -2161,7 +3171,9 @@ bot_token = "t"
 runtime_arn = "not-a-valid-arn"
 "#;
         let err = parse_config(toml, "test").unwrap_err();
-        assert!(err.to_string().contains("not a valid AgentCore Runtime ARN"));
+        assert!(err
+            .to_string()
+            .contains("not a valid AgentCore Runtime ARN"));
     }
 
     #[test]
@@ -2174,7 +3186,9 @@ bot_token = "t"
 runtime_arn = "arn:aws:s3:us-east-1:123456789012:bucket/my-bucket"
 "#;
         let err = parse_config(toml, "test").unwrap_err();
-        assert!(err.to_string().contains("not a valid AgentCore Runtime ARN"));
+        assert!(err
+            .to_string()
+            .contains("not a valid AgentCore Runtime ARN"));
     }
 
     #[test]
@@ -2187,7 +3201,9 @@ bot_token = "t"
 runtime_arn = "arn:aws:bedrock-agentcore:us-east-1:123456789012:agent/my-agent"
 "#;
         let err = parse_config(toml, "test").unwrap_err();
-        assert!(err.to_string().contains("not a valid AgentCore Runtime ARN"));
+        assert!(err
+            .to_string()
+            .contains("not a valid AgentCore Runtime ARN"));
     }
 
     #[test]
@@ -2230,5 +3246,73 @@ cancel_strategy = "noop"
         let cfg = parse_config(toml, "test").unwrap();
         let ac = cfg.agentcore.unwrap();
         assert_eq!(ac.cancel_strategy, AgentCoreCancelStrategy::Noop);
+    }
+
+    #[test]
+    fn lineworks_activation_validator() {
+        // Serialized via env hygiene: clear all LINEWORKS_* first (tests in
+        // this binary do not otherwise touch these vars).
+        for var in [
+            "LINEWORKS_BOT_ID",
+            "LINEWORKS_BOT_SECRET",
+            "LINEWORKS_CLIENT_ID",
+            "LINEWORKS_CLIENT_SECRET",
+            "LINEWORKS_SERVICE_ACCOUNT",
+            "LINEWORKS_PRIVATE_KEY",
+            "LINEWORKS_PRIVATE_KEY_FILE",
+        ] {
+            std::env::remove_var(var);
+        }
+
+        let full = LineWorksConfig {
+            bot_id: Some("1".into()),
+            bot_secret: Some("s".into()),
+            client_id: Some("c".into()),
+            client_secret: Some("cs".into()),
+            service_account: Some("sa@x".into()),
+            private_key: Some("pem".into()),
+            ..Default::default()
+        };
+        assert!(full.resolve().is_complete());
+
+        // Empty environment → not activated.
+        assert!(!LineWorksConfig::default().resolve().is_complete());
+
+        // Any missing credential → incomplete (bot id alone must NOT activate).
+        let only_bot_id = LineWorksConfig {
+            bot_id: Some("1".into()),
+            ..Default::default()
+        };
+        assert!(!only_bot_id.resolve().is_complete());
+        let mut partial = full.clone();
+        partial.client_secret = None;
+        assert!(!partial.resolve().is_complete());
+
+        // Empty-string config values are treated as unset.
+        let mut empty_val = full.clone();
+        empty_val.bot_secret = Some(String::new());
+        assert!(!empty_val.resolve().is_complete());
+
+        // Empty-string ENV values are also treated as unset...
+        let mut needs_env = full.clone();
+        needs_env.bot_id = None;
+        std::env::set_var("LINEWORKS_BOT_ID", "");
+        assert!(!needs_env.resolve().is_complete());
+        // ...while a real env value completes the set.
+        std::env::set_var("LINEWORKS_BOT_ID", "99");
+        assert!(needs_env.resolve().is_complete());
+        std::env::remove_var("LINEWORKS_BOT_ID");
+
+        // private_key_file counts as key material only when READABLE —
+        // activation must match adapter construction, which reads the file.
+        let mut file_key = full.clone();
+        file_key.private_key = None;
+        file_key.private_key_file = Some("/nonexistent/lineworks_key.pem".into());
+        assert!(!file_key.resolve().is_complete());
+        let tmp = std::env::temp_dir().join("lineworks_test_key_validator.pem");
+        std::fs::write(&tmp, "-----BEGIN PRIVATE KEY-----").unwrap();
+        file_key.private_key_file = Some(tmp.to_string_lossy().into_owned());
+        assert!(file_key.resolve().is_complete());
+        let _ = std::fs::remove_file(&tmp);
     }
 }

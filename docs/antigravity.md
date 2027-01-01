@@ -1,44 +1,12 @@
 # Google Antigravity CLI (agy)
 
-OpenAB supports [Google Antigravity CLI](https://antigravity.google/) via the `agy-acp` adapter — a thin Rust binary that translates ACP JSON-RPC into `agy -p` invocations.
+OpenAB supports [Google Antigravity CLI](https://antigravity.google/) via Google's [native `agy acp` server](https://antigravity.google/docs/cli/acp). Native ACP accepts Discord image prompts, exposes base models through `/models` and reasoning effort through `/effort` (`thought_level` when supported by the active model), and can resume sessions created with native ACP. However, a resumed native-ACP session may restore the conversation without preserving the previously selected `model`, `thought_level`, or `mode` (observed on `agy 1.6.0`; tracked upstream in [`google-antigravity/antigravity-cli#1460`](https://github.com/google-antigravity/antigravity-cli/issues/1460)).
 
-## How It Works
+> **Note:** The legacy `agy-acp` shim has been deprecated and removed now that `antigravity-cli` natively supports `agy acp`.
 
-```
-openab ──ACP JSON-RPC──► agy-acp ──spawns──► agy --add-dir /home/agent -p "prompt"
-                                              agy --add-dir /home/agent --conversation <ID> -p "follow-up"
-```
+## Recovering a legacy thread
 
-- First prompt in a session: `agy -p "text"`, then discovers the conversation ID
-- Subsequent prompts: `agy --conversation <ID> -p "text"` (resumes specific conversation)
-- Only the **delta** (new response) is sent back — previous turns are not repeated
-- Full `<sender_context>` metadata is passed through to agy
-
-## Configuration
-
-```toml
-[agent]
-# command defaults from OPENAB_AGENT_COMMAND="agy-acp"
-# Only override if you need non-default behavior
-```
-
-### Environment Variables
-
-| Variable | Description | Default |
-|----------|-------------|---------|
-| `AGY_WORKING_DIR` | Working directory for agy invocations | `/tmp` |
-| `AGY_EXTRA_ARGS` | Extra arguments prepended to every `agy` invocation (optional) | (none) |
-| `OPENAB_TOOL_DISPLAY` | Controls filtering of intermediate thinking narration ("I will..."). `full` or unset keeps all output; `compact`/`none`/`off` drops leading narration-only parts. | `full` |
-
-## Steering Files
-
-agy reads `AGENTS.md` and `GEMINI.md` when it considers a directory a workspace:
-
-1. `AGENTS.md` and `GEMINI.md` are loaded first and injected into the system prompt
-2. agy does not disclose how it determines HOME as a workspace, but `--add-dir` explicitly adds a directory
-3. agy-acp **automatically** passes `--add-dir <working_dir>` on every invocation — no configuration needed
-
-Place your steering instructions in `/home/agent/AGENTS.md` or `/home/agent/GEMINI.md` — they will be read on every prompt as long as `working_dir` points to that directory.
+If an existing Discord thread was created with the legacy `agy-acp` adapter, native `agy acp` may accept `session/load` with the legacy session ID and return `trajectory not found` when you send a message. Run [`/reset`](slash-commands.md#reset) in the affected Discord thread to clear the previous session and start a fresh native ACP session, or start a new Discord thread.
 
 ## Docker
 
@@ -48,30 +16,28 @@ docker build -f Dockerfile.antigravity -t openab-antigravity .
 
 ## Authentication
 
-Antigravity CLI uses Google Sign-In (OAuth). Authenticate inside the container:
+Antigravity CLI uses Google Sign-In (OAuth). Run `agy acp --login` (or `$OPENAB_AGENT_AUTH_COMMAND`) inside the container:
 
 ```bash
-kubectl exec -it deployment/openab-antigravity -- sh -c "$OPENAB_AGENT_AUTH_COMMAND"
+kubectl exec -it deployment/openab-antigravity -- sh -c 'exec $OPENAB_AGENT_AUTH_COMMAND'
 ```
 
-Complete the device flow in your browser. Auth tokens persist in the PVC at `~/.gemini/`.
+Complete the device flow in your browser. Persist the agent's home directory to retain your sign-in across container replacements.
 
 ## Helm
 
+This example deploys only Antigravity and uses the image's default `agy acp` command. Replace the bot token and channel ID before deploying.
+
 ```yaml
 agents:
+  kiro:
+    enabled: false
   antigravity:
+    image: ghcr.io/openabdev/openab:pre-beta-antigravity
     discord:
-      botToken: "${DISCORD_BOT_TOKEN}"
-      allowedChannels: ["123456789"]
-    agent:
-      command: "agy-acp"
-      args: []
-      workingDir: "/home/agent"
-    # image: leave empty — chart auto-resolves to openab:<tag>-antigravity
+      botToken: "YOUR_DISCORD_BOT_TOKEN"
+    configToml: |
+      [discord]
+      bot_token = "${DISCORD_BOT_TOKEN}"
+      allowed_channels = ["123456789"]
 ```
-
-## Limitations
-
-- **No streaming**: `agy -p` returns the full response at once; the adapter sends it as a single `agent_message_chunk` notification.
-- **Cancel is a no-op**: `agy -p` runs to completion; `session/cancel` acknowledges but cannot interrupt.

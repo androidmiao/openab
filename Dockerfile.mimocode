@@ -1,18 +1,26 @@
+# Pinned so the shipped Node.js version is explicit; bump it on Node security
+# releases. Passing just the major (e.g. NODE22_VERSION=22) floats to the latest.
+ARG NODE22_VERSION=22.24.0
+
 # --- Build stage ---
 FROM rust:1-bookworm AS builder
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates/openab-core/Cargo.toml crates/openab-core/Cargo.toml
 COPY crates/openab-gateway/Cargo.toml crates/openab-gateway/Cargo.toml
-RUN mkdir -p src crates/openab-core/src crates/openab-gateway/src \
+COPY crates/openab-mcp/Cargo.toml crates/openab-mcp/Cargo.toml
+COPY crates/openab-cp/Cargo.toml crates/openab-cp/Cargo.toml
+RUN mkdir -p src crates/openab-core/src crates/openab-gateway/src crates/openab-mcp/src crates/openab-cp/src \
     && echo 'fn main() {}' > src/main.rs \
     && echo '' > crates/openab-core/src/lib.rs \
     && echo '' > crates/openab-gateway/src/lib.rs \
+    && echo '' > crates/openab-mcp/src/lib.rs \
+    && echo '' > crates/openab-cp/src/lib.rs \
     && cargo build --release \
-    && rm -rf src crates/openab-core/src crates/openab-gateway/src
+    && rm -rf src crates/openab-core/src crates/openab-gateway/src crates/openab-mcp/src crates/openab-cp/src
 COPY crates/ crates/
 COPY src/ src/
-RUN touch src/main.rs crates/openab-core/src/lib.rs crates/openab-gateway/src/lib.rs && cargo build --release
+RUN touch src/main.rs crates/openab-core/src/lib.rs crates/openab-gateway/src/lib.rs crates/openab-mcp/src/lib.rs crates/openab-cp/src/lib.rs && cargo build --release
 
 # --- Runtime stage ---
 # MiMo-Code (https://github.com/XiaomiMiMo/MiMo-Code) is a fork of OpenCode
@@ -23,11 +31,11 @@ RUN touch src/main.rs crates/openab-core/src/lib.rs crates/openab-gateway/src/li
 # ACP is supported via `mimo acp` (same JSON-RPC/stdio protocol as OpenCode).
 #
 # Version is pinned for reproducible builds.
-FROM node:22-trixie-slim
+FROM node:${NODE22_VERSION}-trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl procps ripgrep tini unzip && rm -rf /var/lib/apt/lists/*
 
 # Install MiMo-Code
-ARG MIMOCODE_VERSION=0.1.1
+ARG MIMOCODE_VERSION=0.1.17
 RUN npm install -g @mimo-ai/cli@${MIMOCODE_VERSION} --retry 3
 
 # Install gh CLI

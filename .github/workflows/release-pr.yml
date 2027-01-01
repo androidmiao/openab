@@ -17,30 +17,36 @@ on:
           - major
         default: patch
 
+permissions:
+  contents: read
+
 jobs:
   create-release-pr:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      pull-requests: write
+    permissions: {}
     steps:
       - name: Generate App token
         id: app-token
-        uses: actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         with:
           client-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
 
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           token: ${{ steps.app-token.outputs.token }}
           fetch-depth: 0
 
       - name: Resolve version
         id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_BUMP: ${{ inputs.bump }}
         run: |
-          if [ -n "${{ inputs.version }}" ]; then
-            VERSION="${{ inputs.version }}"
+          if [ -n "$INPUT_VERSION" ]; then
+            VERSION="$INPUT_VERSION"
           else
             CURRENT=$(grep '^version:' charts/openab/Chart.yaml | awk '{print $2}')
             BASE="${CURRENT%%-*}"
@@ -49,7 +55,7 @@ jobs:
               VERSION="${BASE}-beta.$((BETA_NUM + 1))"
             else
               IFS='.' read -r major minor patch <<< "$BASE"
-              case "${{ inputs.bump }}" in
+              case "$INPUT_BUMP" in
                 major) major=$((major + 1)); minor=0; patch=0 ;;
                 minor) minor=$((minor + 1)); patch=0 ;;
                 patch) patch=$((patch + 1)) ;;
@@ -65,9 +71,10 @@ jobs:
           echo "stable=${STABLE}" >> "$GITHUB_OUTPUT"
 
       - name: Update version files
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          STABLE: ${{ steps.version.outputs.stable }}
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
-          STABLE="${{ steps.version.outputs.stable }}"
           # Chart.yaml always gets the full version (beta or stable)
           sed -i "s/^version: .*/version: ${VERSION}/" charts/openab/Chart.yaml
           sed -i "s/^appVersion: .*/appVersion: \"${VERSION}\"/" charts/openab/Chart.yaml
@@ -77,8 +84,9 @@ jobs:
       - name: Create release PR
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          STABLE: ${{ steps.version.outputs.stable }}
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
           BRANCH="release/v${VERSION}"
           git config user.name "openab-app[bot]"
           git config user.email "274185012+openab-app[bot]@users.noreply.github.com"
@@ -86,7 +94,36 @@ jobs:
           git add -A
           git commit -m "release: v${VERSION}"
           git push origin "$BRANCH"
+          # Generated body carries a Review Contract so review-contract.yml
+          # passes without a maintainer exemption label.
+          BODY_FILE="$(mktemp)"
+          cat > "$BODY_FILE" <<EOF
+          Merge this PR to tag \`v${VERSION}\` and trigger the build pipeline.
+
+          ## Review Contract
+
+          ### Goal
+
+          Set \`charts/openab/Chart.yaml\` (\`version\`, \`appVersion\`) to \`${VERSION}\` and \`Cargo.toml\` to \`${STABLE}\`, so that merging tags \`v${VERSION}\` and starts the release build.
+
+          ### Non-goals
+
+          No source, chart template, or workflow changes. The release notes are written separately on the GitHub release.
+
+          ### Accepted Residual Risks
+
+          This PR does not test the release contents. The pre-release images are validated after the build, before any stable promotion.
+
+          ### Acceptance Criteria
+
+          - [ ] The diff only changes version fields in \`charts/openab/Chart.yaml\` and \`Cargo.toml\`.
+          - [ ] CI checks pass.
+
+          ### Follow-ups
+
+          Verify the published images and update the GitHub release notes after the build completes.
+          EOF
           gh pr create \
             --title "release: v${VERSION}" \
-            --body "Merge this PR to tag \`v${VERSION}\` and trigger the build pipeline." \
+            --body-file "$BODY_FILE" \
             --base main --head "$BRANCH"
